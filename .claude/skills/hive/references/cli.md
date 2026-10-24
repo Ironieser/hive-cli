@@ -23,7 +23,7 @@ hive prune [--older-than 7d] [--keep N] [--dry-run]  # trim finished tasks from 
 hive nodes                                            # pool table (auto-starts the poller)
 hive poll                                             # force an immediate node poll
 hive health [report NODE [-r TEXT] | check NODE | clear NODE]
-hive pool add [PRESET|script] [--count N] [--time T] | hive pool config | hive pool release …
+hive pool add [PRESET|script] [--count N] [--time T] [--dry-run] | hive pool config | hive pool release …
 hive feedback "text" | submit --title T [--severity S] [--tags a,b] [--task 1,2] | list | show ID
 hive queue daemon start|stop|restart|status|logs      # scheduler
 hive daemon start|stop|restart|status|logs            # node poller
@@ -348,7 +348,8 @@ hive pool release --idle | JOBID # ⚠ HUMAN-ONLY: refuses without a TTY; no --y
 ```
 
 `pool add` validates with `sbatch --test-only` first and redirects hold-job stdout to
-`~/.hive/pool-logs/`. It excludes every quarantined node (`hive health`) by itself —
+`~/.hive/pool-logs/`. It excludes every quarantined node, and every node hive cancelled a hold
+job on in the last hours (`hive health` shows until when), by itself —
 SLURM favours broken nodes because their GPUs are always free — plus `--exclude`, the
 script's own `#SBATCH --exclude`, and an `"exclude"` key in `pool_config.json` (top
 level or per preset). `--no-auto-exclude` turns the first off.
@@ -360,6 +361,16 @@ is bounded by `max_nodes` (default `min_nodes` + 2; every hold job counts, usabl
 not), 2 submissions per decision, one decision per 10 min, 12 submissions per day and
 `until`, which is required. It counts hold jobs by asking SLURM and submits nothing when
 it cannot, or when its state file cannot be read or written. `"enabled"` must be `true`.
+With `"fallback_presets": ["normal"]` autoscale asks SLURM when a hold job of each preset
+would start and submits with the first of `preset` + these that starts within
+`renew_before`, else the one that starts soonest (a fallback keeps its script's own
+`--time`, which must be longer than `renew_before`). A **queued** hold job then counts as
+usable only if SLURM expects it to start within `renew_before` or it is under 30 min old;
+one that is not still stands in for a new one unless the new one would be there sooner
+(it waits in another partition and starts later, or has no start planned). Queued hold
+jobs always count towards `max_nodes`. Without `fallback_presets` every queued hold job
+counts, as before. `hive pool add PRESET --dry-run` submits nothing and prints when
+SLURM would start such a hold job.
 With `"active_within": "48h"` it only acts while a task was submitted in that time (or is
 still pending or running): an unused pool runs out by itself, and the first `hive submit`
 afterwards brings it back — the hold jobs are submitted at the next decision, within

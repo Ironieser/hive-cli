@@ -12,6 +12,7 @@
   "autoscale": {
     "enabled": false,
     "preset": "highgpu",
+    "fallback_presets": ["normal"],
     "min_nodes": 4,
     "max_nodes": 6,
     "time": "7-00:00:00",

@@ -532,17 +532,24 @@ def release_broken(health, jobs_db, quarantined, busy_jids, gone_jids, db_update
     jid = due[0]
     node_name = gpu_jobs[jid].get("node")
     attempts = list(hh.released_jobs(health))
+    on_trial = hh.is_probation_job(health.get("nodes", {}).get(node_name) or {}, jid)
     # More hold jobs out than in is a fault of the cluster, or of the probe — not the
     # moment to give the pool back.
     if len(broken) > len(working):
         why = (f"{len(broken)} GPU hold job(s) are on quarantined nodes and only {len(working)} "
                f"are known to work — none is cancelled automatically")
         ok = False
-    elif hh.releases_today(health, now) >= hh.RELEASE_MAX_PER_DAY:
-        why = f"{hh.RELEASE_MAX_PER_DAY} hold jobs released in the last 24 h (the limit)"
+    elif hh.release_limit(health, node_name, jid, now):
+        why = hh.release_limit(health, node_name, jid, now)
         ok = False
     else:
-        ok, why = hh.release_hold_job(health, node_name, jid, now)
+        # The node's other hold jobs were there when it went bad: a healthy answer
+        # from one of them later does not lift the ban on new hold jobs.
+        # (With a node DB that is not fresh they are not known: hh then puts nobody
+        # on trial there.)
+        others = [j for j, i in jobs_db.items() if i.get("node") == node_name and j != jid] \
+            if db_fresh else None
+        ok, why = hh.release_hold_job(health, node_name, jid, now, others=others)
         if not ok:
             # Asked SLURM (under queue.lock) and was refused: not again every cycle, and
             # the next one that is due gets its turn.
@@ -554,10 +561,16 @@ def release_broken(health, jobs_db, quarantined, busy_jids, gone_jids, db_update
         _release_held = (jid, why)
         return hh.released_jobs(health) != attempts              # an attempt was recorded
     _release_held = None
-    reason = health["nodes"][node_name].get("reason")
-    logging.warning("Released hold job %s on %s (scancel): its GPU failed %d checks in a row "
-                    "— %s. The node stays quarantined.", jid, node_name, hh.RELEASE_FAILS, reason)
-    ev.record("pool_release", job=jid, node=node_name, source="auto", reason=reason)
+    rec = health["nodes"][node_name]
+    reason = rec.get("reason")
+    until = time.strftime("%Y-%m-%dT%H:%M", time.localtime(hh.ban_until(rec, now) or now))
+    logging.warning("Released hold job %s on %s (scancel): its GPU failed %d checks in a row%s "
+                    "— %s. The node stays quarantined; no new hold job is asked for there "
+                    "before %s.", jid, node_name,
+                    hh.PROBATION_FAILS if on_trial else hh.RELEASE_FAILS,
+                    " (the node had a record)" if on_trial else "", reason, until)
+    ev.record("pool_release", job=jid, node=node_name, source="auto", reason=reason,
+              no_apply_until=hh.ban_until(rec, now) or None, probation=on_trial or None)
     request_repoll(f"hold job {jid} released")
     return True
 
@@ -1955,6 +1968,10 @@ def _cycle(probe_cache, final):
                     pass       # it saw no GPU: no witness for or against the node's
                 elif ec == 0 and node_name:
                     health_changed |= hh.clear_strikes(health, node_name)
+                    # ...and a hold job that came after the node's ban has shown it
+                    # works — if the task used the card at all
+                    if (task.get("gpu_peak_mb") or 0) > 0:
+                        health_changed |= hh.proved(health, node_name, jid)
                 elif (node_name and dur is not None and dur < hh.FAST_FAIL_SECS + 2 * int(
                         health.get("nodes", {}).get(node_name, {}).get("slow_init_secs") or 0)):
                     # (on a slow node "fast" starts after its CUDA init, which alone
@@ -2121,6 +2138,9 @@ def _cycle(probe_cache, final):
             _health_checked[jid] = time.time()
             if verdict == "ok":
                 hh.hold_check(health, node_name, jid, verdict)    # see release_broken()
+                if hh.proved(health, node_name, jid):
+                    logging.info("Node %s: hold job %s, which came after its ban, is "
+                                 "healthy — its record is cleared", node_name, jid)
             secs = hh.cuda_secs(detail) if verdict == "ok" else None
             slow_ok = hh.may_become_slow(health["nodes"].get(node_name, {}))
             if secs is not None and secs > hh.CUDA_INIT_DEADLINE and not slow_ok:
@@ -2169,6 +2189,16 @@ def _cycle(probe_cache, final):
                 ev.record("release", node=node_name, source="auto", detail=detail)
 
         releasing = hh.release_enabled()
+        # (only with a node DB that is there and fresh: a hold job missing from the
+        # witness list would be taken for one that came later)
+        _on = None
+        _dba = _age_seconds(db_updated)
+        if jobs_db and _dba is not None and _dba <= NODE_DB_STALE_SECS:
+            _on = {}
+            for _j, _i in jobs_db.items():
+                _on.setdefault(_i.get("node"), []).append(_j)
+        if hh.adopt_legacy(health, _on, now):
+            health_changed = True
         gone_jids = {str(e.get("jid")) for e in hh.released_jobs(health, RELEASED_HIDE_SECS)
                      if not e.get("failed")}
         for jid in [j for j in _health_checked if j not in jobs_db]:
@@ -2955,7 +2985,9 @@ def _cycle(probe_cache, final):
 
         if health_changed:
             hh.save(health)
-        sync_excludes_async(quarantined)      # also when it shrank: nodes come back
+        # What queued hold jobs exclude is the no-apply list: the quarantined nodes
+        # and those released through their good card while their ban still runs.
+        sync_excludes_async(hh.no_apply_nodes(health))    # also when it shrank
 
         # ── (3) Starvation watchdog ──────────────────────────────────────────
         # Only tasks that wanted a node count: one held by a dependency or a

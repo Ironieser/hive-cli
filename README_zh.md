@@ -217,6 +217,11 @@ CUDA context，两步各有时限：
 不会被取消；每天最多取消 4 个；坏的 GPU hold job 比好的还多时一个都不取消。
 `hive health` 会列出被取消的作业。
 
+被隔离的节点不会被申请。调度器在某节点取消过 hold job 之后，2 小时内不再向该节点申请
+新的 hold job（每再取消一次就加倍，最长 24 小时），即使期间节点通过另一个 hold job 探测
+正常而解除隔离也不提前放开（一张坏卡、一张好卡的节点）。到期后可以再次申请，但新 hold
+job 处于试用期：连续两次检查失败就取消它。
+
 ### 节点池自动补充
 
 ```json
@@ -227,7 +232,13 @@ CUDA context，两步各有时限：
 写入 `~/.hive/pool_config.json` 后，调度器会自动维持 `min_nodes` 个可用的 hold job，并在
 它们到期前提交替换的。它会自行提交作业，因此有多重上限：总数不超过 `max_nodes`，每次
 最多 2 个，每 10 分钟决策一次，每天最多 12 个，`until`（必填）之后停止。它通过查询
-SLURM 来统计 hold job，查询不到时什么都不做。加上 `"active_within": "48h"` 后，只有在这段时间内
+SLURM 来统计 hold job，查询不到时什么都不做。排队中的 hold job 只有在 SLURM 预计它
+`renew_before` 之内能开始（或刚提交、SLURM 还没来得及排）时才算数：在满载分区里等几周的
+作业不是可用容量。加上 `"fallback_presets": ["normal"]` 后，新 hold job 会用 `preset` 和这些
+备选里第一个能及时开始的预设提交，都不能及时开始时用最早开始的那个（`hive pool add 预设
+--dry-run` 显示 SLURM 的估计）；备选预设使用其脚本自己的 `--time`。不能及时开始的排队作业
+仍然顶替一个新作业，除非新作业能更早到位——所以集群全满时不会越排越多；不配置
+`fallback_presets` 时行为与以前完全相同。加上 `"active_within": "48h"` 后，只有在这段时间内
 有任务提交（或仍有任务在排队、运行）时才会补充。`hive pool autoscale` 显示它当前会做什么。
 其他配置项：`"prefer_partitions"`、`"fair_share"`、`"exclude"`、`"auto_prune_days"`
 （默认 14）、`"log_keep_days"`。

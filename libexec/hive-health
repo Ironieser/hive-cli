@@ -88,10 +88,28 @@ def cmd_list(args):
               f"{_ago(r.get('last_check')):<14} {(r.get('last_result') or '—')[:24]:<24} "
               f"{(r.get('reason') or r.get('release_reason') or '')[:60]}")
     q = hh.quarantined_nodes(data)
+    # New hold jobs: quarantined nodes are never asked for; say which others are not,
+    # until when, and where the next hold job is on trial.
+    import time as _t
+    now = _t.time()
+    notes = []
+    for node in sorted(nodes):
+        r = nodes[node]
+        if not isinstance(r, dict):
+            continue
+        until, bans = hh.ban_until(r, now), hh.apply_bans(r, now)
+        if until:
+            notes.append(f"{node} none until {_t.strftime('%m-%d %H:%M', _t.localtime(until))}"
+                         + (f" (×{bans})" if bans else ""))
+        elif bans and r.get("state") != "quarantined":
+            notes.append(f"{node} open, the next one is on trial (×{bans})")
     print()
-    print(f"  {C_DIM}{len(q)} quarantined · re-probed every {hh.HEALTH_CHECK_SECS // 60} min by "
-          f"the scheduler · released after {hh.HEALTH_OK_STREAK} healthy probes · "
-          f"file: {hh.HEALTH_FILE}{C_RESET}")
+    if notes:
+        print(f"  {C_DIM}new hold jobs: {' · '.join(notes)}{C_RESET}")
+        print(f"  {C_DIM}  (a node hive cancelled a hold job on is not asked for again for "
+              f"{hh.APPLY_BAN_SECS // 3600} h, doubling each time, at most "
+              f"{hh.APPLY_BAN_MAX // 3600} h; a hold job that lands there afterwards is "
+              f"cancelled after {hh.PROBATION_FAILS} failed checks){C_RESET}")
     # Hold jobs the scheduler cancelled because their own GPU was broken.
     gone = [e for e in hh.released_jobs(data, 7 * 86400) if not e.get("failed")]
     if gone:
@@ -158,6 +176,7 @@ def cmd_check(args):
         outcome = hh.record_check(data, node, verdict, detail)
         if verdict == "ok":
             hh.hold_check(data, node, jid, verdict)     # healthy: no case against the hold job
+            hh.proved(data, node, jid)
         if verdict == "fail" and data["nodes"][node].get("state") != "quarantined":
             hh.quarantine(data, node, f"CUDA probe failed: {detail}", "verify")
             outcome = "quarantined"

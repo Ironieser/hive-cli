@@ -141,10 +141,18 @@ node_health.json         # self-maintained bad-node list (hive_health.py / `hive
 { "nodes": { "evc43": { "state": "quarantined", "reason": "...", "source": "verify|auto|agent|manual",
              "since": <epoch>, "until": <epoch>, "strikes": 2, "ok_streak": 0,
              "last_check": <epoch>, "last_result": "fail: cuCtxCreate=999", "history": [...],
-             "hold_fails": { "<jobid>": {"n": 3, "first": <epoch>, "last": <epoch>} } } },
+             "hold_fails": { "<jobid>": {"n": 3, "first": <epoch>, "last": <epoch>} },
+             "no_apply_until": <epoch>, "apply_bans": 1, "ban_witness": ["<jobid>", ...] } },
   "released_jobs": [ {"jid": "863692", "node": "evc27", "t": <epoch>, "reason": "..."} ] }
 # hold_fails: failed periodic checks through each hold job, in a row; released_jobs: the
 # hold jobs the scheduler cancelled for a broken GPU (release_broken_hold_jobs).
+# no_apply_until: no new hold job is asked for on the node before this, whatever its
+# `state` (set when hive cancels a hold job there); apply_bans / ban_t: how many such
+# cancellations and when the last was; ban_witness: the hold jobs that were there — only
+# a later one is "on trial" (two failed checks; released_jobs entry with "probation").
+# A null ban_witness = "cannot say": nobody is on trial. A released_jobs entry with
+# "banned" is counted in its node's record; one without (written by an older scheduler)
+# is added to it by hh.adopt_legacy on the next pass.
 # keyed by PHYSICAL node; written under queue.lock by hive-sched (verify/strike/periodic
 # probe) and `hive health`; read by nodes/top (QUAR). See docs/status_model.md.
 
@@ -232,7 +240,9 @@ in pool_config.json the scheduler cancels it once ITS card has failed three peri
 checks in a row over at least an hour (a check on a card that is in use is no verdict) —
 after asking SLURM that it is a running hold job
 on that node, never with a task on it, at most one per cycle and four per day, and not
-when more GPU hold jobs are broken than working. The node stays quarantined.
+when more GPU hold jobs are broken than working. The node stays quarantined, and
+`hh.no_apply_nodes()` — not the quarantine list — is what `pool add` and the queued
+hold jobs exclude: see "no new hold job on a node that was bad" in hive_health.py.
 
 **Files added by these features**
 

@@ -107,7 +107,16 @@ cat > "$TMP/bin/sbatch" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$HIVE_DIR/mock_sbatch.log"
 out=""; for a in "$@"; do [[ "$a" == --output=* ]] && out="${a#--output=}"; done
-[[ "$*" == *"--test-only"* ]] && exit 0
+# --test-only: when it would start, for scripts listed in $HIVE_DIR/mock_start
+# ("script-basename|ISO time|partition"); for any other script SLURM says nothing.
+# $HIVE_DIR/mock_test_only_fail = the question itself fails.
+when="$(awk -F'|' -v s="$(basename "${@: -1}")" '$1 == s {print $2}' "$HIVE_DIR/mock_start" 2>/dev/null)"
+part="$(awk -F'|' -v s="$(basename "${@: -1}")" '$1 == s {print $3}' "$HIVE_DIR/mock_start" 2>/dev/null)"
+if [[ "$*" == *"--test-only"* ]]; then
+  [[ -e "$HIVE_DIR/mock_test_only_fail" ]] && { echo "sbatch: error: Unable to contact slurm controller" >&2; exit 1; }
+  [[ -n "$when" ]] && echo "sbatch: Job 1 to start at $when using 4 processors on nodes n1 in partition $part" >&2
+  exit 0
+fi
 [[ -e "$HIVE_DIR/mock_sbatch_slow" ]] && sleep "$(cat "$HIVE_DIR/mock_sbatch_slow")"
 [[ -e "$HIVE_DIR/mock_sbatch_fail" ]] && { echo "sbatch: error: Batch job submission failed" >&2; exit 1; }
 if [[ "$*" == *"hive_canary"* ]]; then
@@ -116,7 +125,10 @@ if [[ "$*" == *"hive_canary"* ]]; then
 fi
 # a submitted hold job shows up in squeue as queued, like the real thing
 n=$(( $(cat "$HIVE_DIR/mock_sbatch_n" 2>/dev/null || echo 6100) + 1 )); echo "$n" > "$HIVE_DIR/mock_sbatch_n"
-echo "$n|PENDING|7-00:00:00|" >> "$HIVE_DIR/mock_hold_jobs"
+# ...with no start planned, queued now ($HIVE_DIR/mock_now = the test's clock), in the
+# partition mock_start names for its script
+qd="$(cat "$HIVE_DIR/mock_now" 2>/dev/null || date +%Y-%m-%dT%H:%M:%S)"
+echo "$n|PENDING|7-00:00:00||N/A|$qd|$part" >> "$HIVE_DIR/mock_hold_jobs"
 echo "Submitted batch job $n"
 EOF
 cat > "$TMP/bin/scancel" <<'EOF'

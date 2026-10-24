@@ -2107,6 +2107,45 @@ chk("at most MAX_PER_RUN at a time", hauto.plan(C, [], set(), [])[0] == hauto.MA
 chk("queued hold jobs count as on their way", hauto.plan(C, HJ(2) + HJ(2, state="PENDING", first=6010), set(), [])[0] == 0)
 chk("hold jobs about to expire are replaced before they do",
     hauto.plan(C, HJ(4, left=6 * 3600), set(), [])[0] == 2)
+# ...but only while they are on their way: twelve hold jobs queued for three weeks read
+# as "29 usable of 10 wanted" while the running ones were a day from expiring (2026-10-09)
+_now = time.time()
+def PJ(n, start=None, age=7200, first=6020, part="highgpu"):
+    return [{"jid": str(first + i), "state": "PENDING", "node": "", "left": 600000,
+             "start": start, "queued_at": _now - age, "part": part} for i in range(n)]
+OFFER = (_now + 3 * 3600, "normal")          # SLURM: a new hold job would start in 3 h, in "normal"
+def PL(jobs, offer=OFFER, cfg=None):
+    return hauto.plan(cfg or C, jobs, set(), [], _now, offer=offer)
+chk("a queued hold job SLURM starts within renew_before counts", PL(HJ(2) + PJ(2, start=_now + 3 * 3600))[0] == 0)
+chk("one SLURM starts in three weeks does not, when a new one would be there in 3 h",
+    PL(HJ(2) + PJ(2, start=_now + 21 * 86400))[0] == 2)
+chk("...nor one with no start in sight", PL(HJ(2) + PJ(2))[0] == 2)
+chk("SLURM was not asked about a new one: every queued hold job stands in, as it always did",
+    PL(HJ(2) + PJ(2), offer=None)[0] == 0 and PL(HJ(2) + PJ(2, start=_now + 21 * 86400), offer=None)[0] == 0)
+chk("SLURM did not say when, or not where, a new one would start: the same",
+    PL(HJ(2) + PJ(2), offer=(None, ""))[0] == 0 and PL(HJ(2) + PJ(2), offer=(_now + 3 * 3600, ""))[0] == 0)
+chk("...and without an offer the figures read as they always did",
+    PL(HJ(2) + PJ(2), offer=None)[1] == "4 usable of 4 wanted"
+    and PL(HJ(1) + PJ(1), offer=None)[1] == "2 usable of 4 wanted, 2 in total")
+chk("a queued hold job whose partition is a list that names the new one's, or is not known, stands in",
+    PL(HJ(2) + PJ(2, part="normal,preemptable"))[0] == 0 and PL(HJ(2) + PJ(2, part=""))[0] == 0)
+chk("a queued hold job in the partition the new one would go to stands in: it is ahead there",
+    PL(HJ(2) + PJ(2, part="normal"))[0] == 0)
+chk("one that starts no later than a new one would stands in",
+    PL(HJ(2) + PJ(2, start=_now + 20 * 3600), offer=(_now + 40 * 3600, "normal"))[0] == 0
+    and PL(HJ(2) + PJ(2, start=_now + 20 * 3600), offer=(_now + 14 * 3600, "normal"))[0] == 2)
+chk("a new one counts whatever SLURM says of its start (QUEUE_GRACE), or every decision would submit again",
+    PL(HJ(2) + PJ(2, age=60))[0] == 0 and PL(HJ(2) + PJ(2, age=60, start=_now + 21 * 86400))[0] == 0)
+chk("a queued hold job nothing is known about counts (not knowing is no reason to submit)",
+    PL(HJ(2) + [dict(j, queued_at=None) for j in PJ(2)])[0] == 0)
+chk("a start in the past is a plan SLURM did not keep: it does not make the job capacity",
+    PL(HJ(2) + PJ(2, start=_now - 30 * 86400))[0] == 2
+    and "2 queued with no start in time" in PL(HJ(2) + PJ(2, start=_now - 30 * 86400))[1])
+_n, _why = PL(HJ(2) + PJ(4))
+chk("queued hold jobs with no start in time still count towards max_nodes, and it says so",
+    _n == 0 and "max_nodes" in _why and "4 queued with no start in time" in _why)
+chk("renew_before 0: a queued hold job due within the hour still counts",
+    PL(HJ(2) + PJ(2, start=_now + 600), cfg=dict(C, renew_before=0))[0] == 0)
 chk("hold jobs on quarantined or slow nodes do not count as usable",
     hauto.plan(C, HJ(4, nodes=["bad", "bad", "g1", "g2"]), {"bad"}, [])[0] == 2)
 chk("...but they do count towards max_nodes",
@@ -2205,6 +2244,121 @@ _n, _why = hauto.run(set()); time.sleep(2.0)
 hauto.SUBMIT_TIMEOUT = _st
 chk("hive pool add killed by the timeout after it had submitted: the job is counted",
     len(hauto.load_state()["submitted"]) >= 1 and len(hauto.load_state()["submitted"]) >= len(real_submits()) - 1)
+# "fallback_presets": the preset SLURM starts in time, else the one it starts soonest
+def acfg2(**kw):
+    a = {"enabled": True, "min_nodes": 3, "max_nodes": 5, "preset": "highgpu", "time": "7-00:00:00",
+         "renew_before": "12h", "until": "2099-01-01", "fallback_presets": ["normal"]}
+    a.update(kw)
+    json.dump({"default": "normal", "presets": {"highgpu": {"script": os.path.join(hs.HIVE_DIR, "hold.slurm")},
+                                                "normal": {"script": os.path.join(hs.HIVE_DIR, "hold_n.slurm")}},
+               "autoscale": a}, open(_cfg, "w"))
+_hn = os.path.join(hs.HIVE_DIR, "hold_n.slurm")
+open(_hn, "w").write("#!/bin/bash\n#SBATCH -p normal\n#SBATCH --time=3-00:00:00\nsleep 1\n")
+_start = os.path.join(hs.HIVE_DIR, "mock_start")
+def starts(high=None, normal=None):
+    iso = lambda h: time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() + h * 3600))
+    open(_start, "w").write("".join(f"{f}|{iso(h)}|{p}\n" for f, h, p in (("hold.slurm", high, "highgpu"),
+                                                                          ("hold_n.slurm", normal, "normal"))
+                                    if h is not None))
+for bad, what in (("normal", "a string"), (["nosuch"], "an unknown preset"), ([3], "a number in the list")):
+    acfg2(fallback_presets=bad)
+    chk(f"off: fallback_presets is {what}", hauto.settings() is None)
+acfg2(fallback_presets=["highgpu", "normal", "normal"])
+chk("fallback_presets: the main preset and repeats are dropped", hauto.settings()["fallback_presets"] == ["normal"])
+for line, secs in (("--time=2-24:00:00   # three days", 259200), ("-t 12:00:00", 43200), ("-t12:00:00", 43200),
+                   ("--time 3-0", 259200), ("--time=1-12:00", 129600), ("--time=30:00", 1800),
+                   ("--time=12:0:0", 43200), ('--time="3-00:00:00"', 259200), ("-p normal -t 6:00:00", 21600),
+                   ("--time=720", 43200), ("--time=4320", 259200), ("--time=UNLIMITED", None),
+                   ("--time-min=1:00:00", None), ("--tasks-per-node=4", None), ("-p normal", None)):
+    open(_hn, "w").write(f"#!/bin/bash\n#SBATCH {line}\nsleep 1\n")
+    chk(f"the time a hold-job script asks for: #SBATCH {line}", hauto._script_time(_hn) == secs)
+open(_hn, "w").write("#!/bin/bash\n##SBATCH --time=1:00:00\n#SBATCH -t 2-0\n#SBATCH --time=6:00:00\nsleep 1\n")
+chk("...said twice: the shorter; a commented-out line is not read", hauto._script_time(_hn) == 21600)
+for line in ("--time=12:00:00", "--time=0-12", "-p normal -t 6:0:0", "--time=720"):
+    open(_hn, "w").write(f"#!/bin/bash\n#SBATCH {line}\nsleep 1\n")
+    chk(f"off: a fallback whose script asks for no more time than renew_before ({line})",
+        hauto.settings() is None and "renew_before" in hauto.check_settings()[1])
+open(_hn, "w").write("#!/bin/bash\n#SBATCH -p normal\n#SBATCH --time=4320\nsleep 1\n")
+chk("a fallback that asks for three days, in minutes, is fine", hauto.settings() is not None)
+open(_hn, "w").write("#!/bin/bash\n#SBATCH -p normal\n#SBATCH --time=3-00:00:00\nsleep 1\n")
+acfg(); fresh(""); starts(high=500, normal=1)
+chk("no fallback_presets: the configured preset, and SLURM is not asked",
+    hauto.choose_preset(hauto.settings())[:3] == ("highgpu", "7-00:00:00", None)
+    and not os.path.exists(os.path.join(hs.HIVE_DIR, "mock_sbatch.log")))
+acfg2(); starts(high=2, normal=1)
+chk("the preferred preset wins whenever it starts in time, even if another is sooner",
+    hauto.choose_preset(hauto.settings())[:2] == ("highgpu", "7-00:00:00"))
+starts(high=500, normal=3)
+_ch = hauto.choose_preset(hauto.settings())
+chk("the preferred one is weeks away, the fallback starts in time: the fallback, with its script's own time",
+    _ch[:2] == ("normal", "") and _ch[2][1] == "normal" and abs(_ch[2][0] - time.time() - 3 * 3600) < 60)
+starts(high=500, normal=60)
+chk("none starts in time: the one that starts soonest", hauto.choose_preset(hauto.settings())[0] == "normal")
+starts(high=60, normal=500)
+chk("...which may be the preferred one", hauto.choose_preset(hauto.settings())[0] == "highgpu")
+starts()
+chk("SLURM says nothing: the configured preset, and no offer",
+    hauto.choose_preset(hauto.settings())[:3] == ("highgpu", "7-00:00:00", None))
+starts(normal=40)
+chk("SLURM says nothing about the preferred one, the fallback is days away: still the preferred one",
+    hauto.choose_preset(hauto.settings())[:3] == ("highgpu", "7-00:00:00", None))
+starts(normal=3)
+chk("...but a fallback that starts in time is taken", hauto.choose_preset(hauto.settings())[0] == "normal")
+starts(high=500)
+chk("SLURM says nothing about the fallback, the preferred one is weeks away: the preferred one, and no "
+    "offer — so the hold jobs that wait in the fallback's partition still stand in",
+    hauto.choose_preset(hauto.settings())[:3] == ("highgpu", "7-00:00:00", None))
+starts(high=500, normal=3); open(os.path.join(hs.HIVE_DIR, "mock_test_only_fail"), "w").write("1")
+chk("SLURM cannot be asked about any preset: the configured one, no offer",
+    hauto.choose_preset(hauto.settings())[:3] == ("highgpu", "7-00:00:00", None))
+os.remove(os.path.join(hs.HIVE_DIR, "mock_test_only_fail"))
+fresh(""); starts(high=500, normal=3)
+_n, _why = hauto.run(set())
+chk("run(): submitted with the fallback's script and not with the main preset's --time",
+    _n == 2 and len(real_submits()) == 2 and all("hold_n.slurm" in l and "--time" not in l for l in real_submits())
+    and "normal would start in" in _why)
+# the queue as SLURM prints it: %S, %V and %P are read
+_old = ("6000|RUNNING|6-00:00:00|n0|2026-01-01T00:00:00|2026-01-01T00:00:00|highgpu\n"
+        "6001|PENDING|7-00:00:00||N/A|2026-01-01T00:00:00|highgpu\n"
+        "6002|PENDING|7-00:00:00||N/A|2026-01-01T00:00:00|highgpu\n")
+acfg2(max_nodes=9); fresh(_old); starts(high=500, normal=3)
+_j = hauto.observe()
+chk("observe(): start, submit time and partition of a queued hold job",
+    _j[1]["start"] is None and _j[1]["queued_at"] and _j[0]["start"] and _j[1]["part"] == "highgpu")
+_n, _why = hauto.run(set())
+chk("one running, two queued for months in a full partition, another starts in 3 h: two are submitted there",
+    _n == 2 and "1 usable of 3 wanted" in _why and all("hold_n.slurm" in l for l in real_submits()))
+_c, _o = _rc(hp2.cmd_autoscale, None)
+chk("hive pool autoscale: how many queued hold jobs count",
+    "4 queued (2 of them new or due to start in time)" in _o and "else normal" in _o)
+# ...and that is all: the two it submitted wait in "normal" with no start planned, but
+# they are ahead of any further one. Six more would fit under max_nodes.
+_t = time.time(); _tot = 0
+for k in range(1, 2 * 144):
+    _tot += hauto.run(set(), now=_t + k * 600)[0]
+chk("two days of decisions later: not one more (a slow queue is not filled up to max_nodes)",
+    _tot == 0 and len(real_submits()) == 2)
+# every partition is weeks away: the soonest gets the missing ones, once
+fresh(_old); starts(high=500, normal=400)
+_tot = sum(hauto.run(set(), now=_t + k * 600)[0] for k in range(2 * 144))
+chk("no partition starts in time: the missing ones go to the soonest, and then no more",
+    _tot == 2 and all("hold_n.slurm" in l for l in real_submits()))
+# the preferred partition is the soonest and hold jobs already wait there: nothing to gain
+fresh(_old); starts(high=60, normal=500)
+_n, _why = hauto.run(set())
+chk("the soonest partition is the one where hold jobs already wait: a full cluster gets no more of them",
+    _n == 0 and real_submits() == [] and "would not be there sooner" in _why)
+_c, _o = _rc(hp2.cmd_autoscale, None)
+chk("...and hive pool autoscale says the same", "would submit 0" in _o and "would not be there sooner" in _o)
+fresh("")
+_r = _sp.run([sys.executable, os.path.join(LIB, "hive-pool"), "add", "normal", "--dry-run", "--count", "3"],
+             capture_output=True, text=True)
+_r2 = _sp.run([sys.executable, os.path.join(LIB, "hive-pool"), "add", _hn, "--dry-run"],
+              capture_output=True, text=True)
+chk("hive pool add --dry-run (preset or script, any --count): SLURM's answer, and nothing is submitted",
+    _r.returncode == 0 and "to start at" in _r.stdout and "to start at" in _r2.stdout
+    and real_submits() == [] and open(_hold).read() == "")
+os.remove(_start); os.remove(_hn)
 # tied to use: "active_within"
 acfg(active_within="48h"); fresh("")
 open(ev.EVENTS_FILE, "w").close(); wq({})
@@ -3314,6 +3468,178 @@ os.environ.pop("HIVE_HEALTH_CANARY")
 hs.request_repoll = _rr2
 relcfg(False); mock("mock_jobinfo"); mock("mock_scancel.log")
 reset_health(); reset_sched_state()
+
+# ════════════════════════════════════════════════════════════════════════════
+print("== no new hold job on a node that was bad; the next one is on trial ==")
+# evc43, 2026-10-11: one dead card, one good. The good card's hold job released the
+# node, the exclusion went with it, and SLURM gave the dead card to the next hold job.
+_now = time.time()
+def _banned(k, t=None, **kw):
+    return dict({"state": "ok", "apply_bans": k, "ban_t": _now if t is None else t}, **kw)
+_d = {"nodes": {}}
+hh.quarantine(_d, "a", "x", "verify")
+chk("a quarantine alone starts no ban: the node is excluded while quarantined, as ever",
+    "no_apply_until" not in _d["nodes"]["a"] and hh.no_apply_nodes(_d) == {"a"})
+hh.release(_d, "a", "2 ok", "auto")
+chk("...and asked for again when it is released (evc101/104 flap and come back within the hour)",
+    hh.no_apply_nodes(_d) == set())
+_d = {"nodes": {"q": {"state": "quarantined", "source": "verify"},
+                "back": _banned(1, no_apply_until=_now + 60),
+                "over": _banned(3, no_apply_until=_now - 60),
+                "far": _banned(1, no_apply_until=1e300), "inf": _banned(1, no_apply_until=float("inf")),
+                "txt": _banned(1, no_apply_until="soon"), "junk": "x", "none": None}}
+chk("excluded: quarantined nodes and released ones whose ban runs; junk never raises",
+    hh.no_apply_nodes(_d) == {"q", "back", "far"})
+chk("a ban further away than any ban can be is read as the longest, not as for ever",
+    hh.ban_until(_d["nodes"]["far"], _now) == _now + hh.APPLY_BAN_MAX)
+chk("the ban doubles with every hold job cancelled there, up to a day",
+    [hh.ban_secs(_banned(k)) // 3600 for k in (0, 1, 2, 3, 4, 5, 60, 1e300, "x", -3, None)]
+    == [2, 2, 4, 8, 16, 24, 24, 24, 2, 2, 2])
+chk("a record lapses a week after the last cancellation, and one without a date counts for nothing",
+    hh.apply_bans(_banned(3, _now - hh.BAN_MEMORY - 1)) == 0 and hh.apply_bans({"apply_bans": 3}) == 0
+    and hh.apply_bans(_banned(3, _now + 9999)) == 0 and hh.apply_bans("x") == 0 and hh.apply_bans(_banned(3)) == 3)
+_r = _banned(1, no_apply_until=_now + 80000); hh.note_fault(_r, _now)
+chk("new evidence never shortens a ban", abs(_r["no_apply_until"] - (_now + 80000)) < 1)
+_r = {"state": "quarantined"}
+chk("...and starts none on a node without a record", not hh.note_fault(_r, _now) and "no_apply_until" not in _r)
+_d = {"nodes": {"a": _banned(1, state="quarantined", no_apply_until=_now - 1, until=0)}}
+hh.record_check(_d, "a", "fail", "cuInit=999")
+chk("a failed check on a node with a record rolls its ban forward",
+    hh.ban_until(_d["nodes"]["a"]) > time.time() + hh.APPLY_BAN_SECS - 60)
+chk("who is on trial: only with a witness list that can be read, and never a witness",
+    [hh.is_probation_job(_banned(1, ban_witness=w), "5") for w in (["4"], ["5"], [5], "5", None, {}, 7)]
+    == [True, False, False, False, False, False, False]
+    and not hh.is_probation_job(_banned(0, ban_witness=["4"]), "5") and not hh.is_probation_job(None, "5"))
+
+# the scheduler: cancel the hold job with the dead card -> ban, with the others as witnesses
+os.environ["HIVE_HEALTH_CANARY"] = "0"
+_rr3 = hs.request_repoll; hs.request_repoll = lambda *a, **k: None
+_synced = []
+_sx = hs.sync_excludes_async; hs.sync_excludes_async = lambda nodes: _synced.append(set(nodes))
+relcfg(True); dead(jobs=("6801", "6802"), good=("701", "702")); evidence("evcZ", "6801")
+hs.run_one_cycle()
+_r = hrec("evcZ")
+chk("cancelling a hold job bans the node for new ones and remembers who was there",
+    scancelled() == ["6801"] and hh.apply_bans(_r) == 1 and _r.get("ban_witness") == ["6801", "6802"]
+    and hh.ban_until(_r) > time.time() + hh.APPLY_BAN_SECS - 60)
+chk("...the ban is on disk before SLURM is asked, and in the event",
+    any(h.get("event") == "hold_job_released" and h.get("bans") == 1 for h in _r["history"])
+    and any('"pool_release"' in l and '"no_apply_until"' in l for l in open(ev.EVENTS_FILE)))
+# the node comes back through its good card: tasks yes, new hold jobs no
+_hp3 = hs.health_probe; hs.health_probe = lambda jid: ("ok", "secs=1")
+_h = hh.load(); _h["nodes"]["evcZ"]["until"] = time.time() - 1; hh.save(_h)
+wdb({"6802": node("evcZ", 72000), "701": node("goodnode", 72000), "702": node("goodnode", 72000)})
+for _ in range(2):
+    recheck("evcZ"); hs.run_one_cycle()
+_r = hrec("evcZ")
+chk("released through the hold job that was already there: usable again",
+    _r["state"] == "ok" and hh.quarantined_nodes() == set())
+chk("...but still not asked for, and its record stands (was: the dead card went to the next hold job)",
+    hh.no_apply_nodes() == {"evcZ"} and hh.apply_bans(_r) == 1 and _synced[-1] == {"evcZ"})
+chk("...`hive pool add` excludes it", hp.build_exclude(_scr, None, [], True)[1] == ["evcZ"])
+chk("...and hive health says until when", "evcZ none until" in _capture(hhealth.cmd_list, None))
+# the ban is over: open, and the next hold job is on trial
+_h = hh.load(); _h["nodes"]["evcZ"]["no_apply_until"] = time.time() - 1; hh.save(_h)
+chk("after the ban the node is asked for again", hh.no_apply_nodes() == set()
+    and "evcZ open, the next one is on trial" in _capture(hhealth.cmd_list, None))
+# a new hold job arrives on the dead card and fails verify
+_h = hh.load(); hh.quarantine(_h, "evcZ", "CUDA probe failed on verify: cuCtxCreate=999", "verify")
+_h["nodes"]["evcZ"].update(last_check=time.time(), since=time.time() - 3600); hh.save(_h)
+chk("quarantined again: its ban starts over", hh.ban_until(hrec("evcZ")) > time.time() + hh.APPLY_BAN_SECS - 60)
+wdb({"6802": node("evcZ", 72000, st="probe_failed"), "6803": node("evcZ", 72000, st="probe_failed"),
+     "701": node("goodnode", 72000), "702": node("goodnode", 72000)})
+mock("mock_jobinfo", "6802|RUNNING|evcZ\n6803|RUNNING|evcZ\n"); mock("mock_scancel.log")
+hs._health_checked.clear()
+evidence("evcZ", "6802", k=2, age=700); evidence("evcZ", "6803", k=1, age=0)
+hs.run_one_cycle()
+chk("on trial: one failed check is not enough, and the old hold job keeps its hour", scancelled() == [])
+evidence("evcZ", "6803", k=2, age=100); hs.run_one_cycle()
+chk("...nor two within minutes of each other", scancelled() == [])
+evidence("evcZ", "6803", k=2, age=700); hs.run_one_cycle()
+_r = hrec("evcZ"); _e = hh.load()["released_jobs"][-1]
+chk("...two checks apart are: the newcomer is cancelled after minutes, not an hour", scancelled() == ["6803"])
+chk("...the ban is twice as long, the witnesses are kept, the cancellation has its own daily limit",
+    hh.apply_bans(_r) == 2 and hh.ban_until(_r) > time.time() + 2 * hh.APPLY_BAN_SECS - 60
+    and _r["ban_witness"] == ["6801", "6802", "6803"]
+    and _e.get("probation") is True and hh.releases_today(hh.load(), probation=True) == 1
+    and hh.releases_today(hh.load()) == 1)
+_h = hh.load()
+_h["released_jobs"] += [{"jid": str(9000 + k), "node": "evcZ", "t": time.time(), "reason": "x", "probation": True}
+                        for k in range(hh.PROBATION_MAX_PER_DAY)]
+chk("the limits are separate, and each holds",
+    "nodes with a record" in hh.release_limit(_h, "evcZ", "7777")
+    and hh.release_limit(_h, "evcZ", "6802") == ""
+    and hh.release_limit({"released_jobs": "junk", "nodes": {}}, "n", "1") != ""
+    and hh.release_limit({"released_jobs": [{"t": "?"}] * 99, "nodes": {"n": _banned(1, ban_witness=[])}}, "n", "1") != "")
+# SLURM refuses, or the record cannot be written: no cancellation, so no ban for one
+dead(jobs=("6801",)); evidence("evcZ", "6801"); mock("mock_scancel_fail", "1")
+hs.run_one_cycle(); mock("mock_scancel_fail")
+_r = hrec("evcZ")
+chk("a scancel SLURM refused leaves no ban and no count",
+    not {"apply_bans", "ban_t", "ban_witness", "no_apply_until"} & set(_r) and hh.load()["released_jobs"][-1].get("failed") is True)
+dead(jobs=("6801",)); evidence("evcZ", "6801")
+_h = hh.load(); _sv = hh.save
+def _nosave(d): raise OSError("disk full")
+hh.save = _nosave
+_ok, _why = hh.release_hold_job(_h, "evcZ", "6801"); hh.save = _sv
+chk("a record that cannot be written: nothing is cancelled and the node is as it was",
+    not _ok and scancelled() == [] and "apply_bans" not in _h["nodes"]["evcZ"]
+    and _h["nodes"]["evcZ"]["hold_fails"]["6801"]["n"] == 3 and _h["released_jobs"] == [])
+# only a hold job that came later, and not too soon, clears the record
+_h = {"nodes": {"n": _banned(2, _now - hh.APPLY_BAN_MAX - 5, ban_witness=["1"]),
+                "soon": _banned(2, _now - 3600, ban_witness=["1"]),
+                "run": _banned(2, _now - hh.APPLY_BAN_MAX - 5, ban_witness=["1"], no_apply_until=_now + 50),
+                "lapsed": _banned(2, _now - hh.BAN_MEMORY - 5, ban_witness=["1"])}}
+chk("a healthy answer from a witness clears nothing", not hh.proved(_h, "n", "1") and hh.apply_bans(_h["nodes"]["n"]) == 2)
+chk("...nor one within a day of the cancellation (it may be the other card), nor while the ban runs",
+    not hh.proved(_h, "soon", "9") and not hh.proved(_h, "run", "9"))
+chk("...one from a hold job that came later does", hh.proved(_h, "n", "9") and "ban_t" not in _h["nodes"]["n"])
+chk("...a lapsed record is tidied away, and nothing happens where there is none",
+    hh.proved(_h, "lapsed", "1") and not hh.proved(_h, "n", "9") and not hh.proved(_h, "nope", "1"))
+_h = {"nodes": {"n": _banned(2, state="quarantined", ban_witness=["1"], no_apply_until=_now + 9)}}
+hh.release(_h, "n", "2 ok", "auto")
+chk("hive's own release keeps the record", hh.apply_bans(_h["nodes"]["n"]) == 2 and hh.no_apply_nodes(_h) == {"n"})
+hh.release(_h, "n", "by hand", "manual")
+chk("...a release by hand clears it", not {"no_apply_until", "apply_bans", "ban_t", "ban_witness"} & set(_h["nodes"]["n"]))
+# hold jobs cancelled before there was a ban
+def _legacy():
+    return {"nodes": {"q": {"state": "quarantined"}, "o": {"state": "ok"}, "x": {"state": "ok"}},
+            "released_jobs": [{"jid": "11", "node": "q", "t": time.time() - 3600},
+                              {"jid": "12", "node": "q", "t": time.time() - 90000},
+                              {"jid": "13", "node": "q", "t": time.time() - 60, "failed": True},
+                              {"jid": "14", "node": "o", "t": time.time() - 60},
+                              {"jid": "15", "node": "gone", "t": time.time() - 60}, "junk"]}
+_h = _legacy()
+chk("without a node DB to name the witnesses nothing is adopted", not hh.adopt_legacy(_h, None) and "ban_t" not in _h["nodes"]["q"])
+_h["released_jobs"] += [{"jid": "16", "node": ["x"], "t": time.time()}, {"jid": "17", "node": "x", "t": float("inf")}]
+chk("with one: the nodes of the last day's cancellations get a ban from now, whatever their state",
+    hh.adopt_legacy(_h, {"q": ["20"]}) and hh.apply_bans(_h["nodes"]["q"]) == 1
+    and _h["nodes"]["q"]["ban_witness"] == ["11", "20"] and hh.ban_until(_h["nodes"]["q"]) > time.time() + 7000
+    and hh.apply_bans(_h["nodes"]["o"]) == 1 and hh.no_apply_nodes(_h) == {"q", "o"}
+    and "ban_t" not in _h["nodes"]["x"] and not hh.adopt_legacy(_h, {}))
+# red team, 2026-10-11 (second round)
+hh.release(_h, "q", "by hand", "manual")
+chk("a release by hand stays: the same cancellation is not adopted a second time",
+    not hh.adopt_legacy(_h, {"q": ["20"]}) and hh.no_apply_nodes(_h) == {"o"})
+_h["released_jobs"].append({"jid": "30", "node": "o", "t": time.time() - 5})      # by an older scheduler
+chk("a cancellation by an older scheduler joins the record, with the hold jobs there as witnesses",
+    hh.adopt_legacy(_h, {"o": ["31"]}) and hh.apply_bans(_h["nodes"]["o"]) == 2
+    and _h["nodes"]["o"]["ban_witness"] == ["14", "30", "31"] and not hh.is_probation_job(_h["nodes"]["o"], "31"))
+_h = {"nodes": {"n": _banned(1, no_apply_until=1e18)}}
+chk("a ban from nowhere is cut to a day, once, so that it ends",
+    hh.adopt_legacy(_h, None) and abs(_h["nodes"]["n"]["no_apply_until"] - time.time() - hh.APPLY_BAN_MAX) < 5
+    and not hh.adopt_legacy(_h, None))
+_h = {"nodes": {"n": _banned(2, _now - hh.BAN_MEMORY - 5, ban_witness=["1"], no_apply_until=_now + 50)}}
+chk("a ban that is running is never cleared, whatever the rest of the record says", not hh.proved(_h, "n", "9"))
+chk("the caller does not know the node's other hold jobs: nobody is on trial there",
+    hh.witnesses(_banned(1, ban_witness=["1"]), ["2"], None) is None
+    and hh.witnesses(_banned(1, ban_witness="junk"), ["2"], ["3"]) is None
+    and hh.witnesses({}, ["2"], ["3", [4]]) == ["[4]", "2", "3"]
+    and hh.witnesses(_banned(1, ban_witness=["999999"]), ["1000000"], ["x"])[-2:] == ["999999", "1000000"])
+hs.health_probe = _hp3; hs.sync_excludes_async = _sx; hs.request_repoll = _rr3
+os.environ.pop("HIVE_HEALTH_CANARY", None)
+relcfg(False); mock("mock_jobinfo"); mock("mock_scancel.log")
+reset_health(); reset_sched_state(); hs._health_checked.clear(); hs._release_refused.clear()
 
 print(f"\nPYTHON SUITE: {P['pass']} passed, {P['fail']} failed")
 sys.exit(1 if P["fail"] else 0)

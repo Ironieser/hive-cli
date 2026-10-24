@@ -228,6 +228,21 @@ left in the install dir and excludes `feedback/inbox/` from its `rsync --delete`
   `released_jobs` BEFORE the scancel; final pass only. `hive pool release` keeps its
   human-only gate — this is the one other way a hold job is cancelled, do not add a third.
   Two hold jobs sat two days on dead cards (evc24/evc27, 2026-10-01) before this.
+- **"No task here" and "no hold job here" are two lists.** Quarantine is the first;
+  `hh.no_apply_nodes()` the second — every quarantined node PLUS every node whose
+  `no_apply_until` is running — and it is what `pool add` and the queued hold jobs
+  exclude. The ban exists only where hive cancelled a hold job (`release_hold_job`;
+  `apply_bans`, `ban_t`): 2 h, doubling per cancellation, at most 24 h, rolled forward
+  by failed checks, and a release of the node does not end it: on evc43 (one dead card,
+  one good) the good card released the node seven times and SLURM handed the dead one
+  to the next hold job each time (2026-10-11). A plain quarantine starts NO ban —
+  evc101/104 flap and come back within the hour, and highgpu has four nodes. Never open
+  a node that is still quarantined: nothing may be able to cancel what lands there.
+  After the ban a hold job that is not in `ban_witness` is on trial (`PROBATION_FAILS`
+  checks `PROBATION_MIN_SECS` apart, own daily limit); a witness list that cannot be
+  read puts nobody on trial. The record lapses after `BAN_MEMORY`, or by `proved` — a
+  later hold job healthy more than a day after the last cancellation — or `hive health
+  clear`. Ban and cancellation are one save, BEFORE the scancel, undone if it fails.
 - **`slow` is a third node state, between ok and quarantined.** A node whose CUDA
   context is created, but in more than `CUDA_INIT_DEADLINE`, is `slow`
   (`hh.mark_slow`): it takes only tasks for which `hh.task_accepts_slow()` holds
@@ -258,6 +273,24 @@ left in the install dir and excludes `feedback/inbox/` from its `rsync --delete`
   `scontrol show job`; no such line = it counts). `hive pool autoscale` must go through the same functions.
   `"active_within"` ties it to use (`last_submit()`; owner `hive-selftest` does not
   count): an unreadable record means "no use", never "use".
+- **A queued hold job is capacity only if it is on its way** (`on_its_way`): SLURM
+  expects it to start within `renew_before` (`squeue %S`), or it is younger than
+  `QUEUE_GRACE`; one SLURM says nothing about at all counts (unknown never submits).
+  It ALWAYS counts towards `max_nodes` — it will run one day. With `"fallback_presets"`
+  the preset is chosen per decision by `choose_preset`: first that starts in time, else
+  soonest, asked through `hive pool add --dry-run` so the estimate has the quarantine
+  exclusions (without them SLURM names a broken node, whose cards are always free).
+  Twelve hold jobs queued for weeks read as "29 usable of 10 wanted" (2026-10-09).
+  **And one that is not on its way still stands in for a new one unless the new one
+  would be there sooner** (`covers`: same partition = it is ahead; or it starts no
+  later). Without that the first version filled a slow queue up to `max_nodes`, one job
+  per grace period. `covers` says "stands in" for everything it does not know (no
+  start or no partition in SLURM's answer, no `%P`; `%P` may be a list). No
+  `fallback_presets` = SLURM is not asked = every queued hold job counts, figures and
+  text exactly as before; an estimate missing for ANY preset keeps the main preset with
+  no offer. What remains bounded only by `max_nodes`: when the soonest partition
+  changes between decisions, each partition can get the deficit once. Scheduler and
+  `hive pool autoscale` both go through `plan_choice`.
 - **`--warn-before` signals the command's process group.** The command runs under
   `setsid` with a no-op USR1 trap in its shell; signalling that shell alone killed it
   and orphaned the program behind it. The heartbeat and sampler loops ignore USR1.
