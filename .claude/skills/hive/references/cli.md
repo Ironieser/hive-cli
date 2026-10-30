@@ -333,6 +333,9 @@ re-run elsewhere; a successful task clears strikes. Quarantined nodes are re-pro
 10 min through a hold job with no running task and released after 2 consecutive healthy
 probes (minimum 1 h hold). A node without any hold job is checked by the health monitor
 instead (reboot detection, canary job — see troubleshooting.md).
+`hive health check` probes through an idle GPU hold job when there is one (never a CPU
+one); a failure through a card in use (a task of ours on it, or busy at the last poll) is
+recorded as `card_in_use` and neither quarantines the node nor extends its hold.
 Ordinary crashes, OOMs and slow failures never count.
 
 ## Pool management

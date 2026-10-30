@@ -3641,5 +3641,45 @@ os.environ.pop("HIVE_HEALTH_CANARY", None)
 relcfg(False); mock("mock_jobinfo"); mock("mock_scancel.log")
 reset_health(); reset_sched_state(); hs._health_checked.clear(); hs._release_refused.clear()
 
+print("== hive health check picks an idle hold job; a full card is no evidence (#39) ==")
+def _hcheck(n):
+    try:
+        _capture(hhealth.cmd_check, _ap.Namespace(node=n))
+    except SystemExit as e:
+        return e.code
+_full = node("evcQ", 72000, st="busy"); _full["gpu"][0].update(util=100, mem_used=79000)
+_cpuh = dict(node("evcQ", 72000, st="cpu"), gpu=[], cpu_only=True)
+_seen, _cp39 = [], hh.cuda_probe
+def _probe39(verdict, detail=""):
+    def f(jid, timeout=None):
+        _seen.append(jid)
+        return verdict, detail
+    return f
+reset_health(); wq({}); wdb({"8001": _full, "8002": node("evcQ", 72000), "8003": _cpuh})
+hh.cuda_probe = _probe39("ok")
+_hcheck("evcQ")
+chk("the probe goes through the idle hold job, not the full one or the CPU one", _seen == ["8002"])
+_seen.clear()
+wq({"1": task(1, state="running", jid="8002", node="evcQ")})
+_hcheck("evcQ")
+chk("...nor through one a task of ours runs on, whatever the last poll saw", _seen == ["8001"])
+reset_health(); wq({}); wdb({"8001": _full, "8003": _cpuh}); _seen.clear()
+hh.cuda_probe = _probe39("fail", "cuCtxCreate=2")
+_rc = _hcheck("evcQ")
+chk("a failure through a full card does not quarantine a healthy node",
+    _rc == 1 and _seen == ["8001"] and hrec("evcQ").get("state") != "quarantined"
+    and hrec("evcQ")["last_result"].startswith(hh.CARD_IN_USE_DETAIL))
+quarantine_old("evcQ"); _until = hrec("evcQ")["until"]; _strikes = hrec("evcQ").get("strikes")
+_hcheck("evcQ")
+chk("...nor extends the quarantine of one that is out",
+    hrec("evcQ")["until"] == _until and hrec("evcQ").get("strikes") == _strikes)
+reset_health(); wdb({"8002": node("evcQ", 72000)})
+_rc = _hcheck("evcQ")
+chk("a failure through an idle card still quarantines the node",
+    _rc == 1 and hrec("evcQ").get("state") == "quarantined")
+reset_health(); wdb({"8003": _cpuh}); _seen.clear()
+chk("a node with only a CPU hold job is not probed", _hcheck("evcQ") == 1 and _seen == [])
+hh.cuda_probe = _cp39; reset_health(); wq({}); wdb({})
+
 print(f"\nPYTHON SUITE: {P['pass']} passed, {P['fail']} failed")
 sys.exit(1 if P["fail"] else 0)
