@@ -370,8 +370,17 @@ left in the install dir and excludes `feedback/inbox/` from its `rsync --delete`
   `checkpoint_warning`, log banner, `hive wait` ⚠) — the new run starts fresh. A dead
   task whose hold-job is **still alive** is a self-crash → `failed`, no retry (don't loop
   a buggy command). Both capped at `MAX_ATTEMPTS`. Never auto-retry the alive-hold-job case.
-- All queue mutations go through `flock` on `queue.lock`; the node DB has its own `flock`
-  on `node_monitor.json.lock`. `nodes`/`queue`/`top` treat `queue.json` as authoritative
+- **`queue.lock` is a `hive_lock.SharedLock`, not a bare flock.** `/lustre` is mounted
+  `localflock`: flock excludes nothing between nodes, and a `hive submit` on one node and
+  the scheduler on another wrote `queue.json` at once (2026-11-02) — the result did not
+  parse, was read as an empty queue for 8 h, and the next save would have erased 3,656
+  tasks. SharedLock adds an mkdir lease directory (`queue.lock.d`) the holder renews;
+  writers `check()` before writing (`LockLost` → write nothing); temp files are named for
+  host+pid (`hl.write_json`); a state file that is there but does not parse raises
+  `CorruptFile` — **never read a broken queue.json as empty**. Every new lock on a file in
+  `~/.hive` that more than one node writes must be a SharedLock.
+- All queue mutations go through `queue.lock` (above); the node DB has its own `flock`
+  on `node_monitor.json.lock` (the poller is a singleton; temp files are PID-scoped). `nodes`/`queue`/`top` treat `queue.json` as authoritative
   for the TASK column.
 - Daemon stop/restart sweeps **all** stale `hive-daemon` processes (>60s old), not just
   the PID-file entry — multiple zombie daemons each burn `srun` steps and can exhaust

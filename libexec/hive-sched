@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import hive_events as ev
 import hive_health as hh   # self-maintained bad-node (quarantine) list
 import hive_autoscale as hauto
+import hive_lock as hl     # queue.lock across nodes (flock alone is node-local here)
 
 # ── Paths ────────────────────────────────────────────────────────────────────
 HIVE_DIR      = os.environ.get("HIVE_DIR", os.path.expanduser("~/.hive"))
@@ -136,37 +137,24 @@ def write_heartbeat():
         pass
 
 
-# ── Queue file operations (all under flock) ───────────────────────────────────
+# ── Queue file operations (all under queue.lock) ─────────────────────────────
+# queue.lock is a hive_lock.SharedLock: flock (same node) + a lease directory (across
+# nodes) — /lustre is mounted `localflock`, so flock alone let a CLI on another node
+# write queue.json together with this scheduler (2026-11-02). See hive_lock.py.
 
-class QueueLock:
-    def __init__(self):
-        self._fd = None
-
-    def __enter__(self):
-        self._fd = open(QUEUE_LOCK, 'w')
-        fcntl.flock(self._fd, fcntl.LOCK_EX)
-        return self._fd
-
-    def __exit__(self, *_):
-        fcntl.flock(self._fd, fcntl.LOCK_UN)
-        self._fd.close()
+def QueueLock():
+    return hl.SharedLock(QUEUE_LOCK)
 
 
 def load_queue(lfd):
-    if not os.path.exists(QUEUE_FILE):
-        return {"version": 1, "next_id": 1, "tasks": {}}
-    try:
-        with open(QUEUE_FILE) as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return {"version": 1, "next_id": 1, "tasks": {}}
+    """The queue. A queue.json that is there but does not parse raises
+    hl.CorruptFile: read as empty, the next save would erase every task."""
+    return hl.load_json_strict(QUEUE_FILE, {"version": 1, "next_id": 1, "tasks": {}})
 
 
 def save_queue(data, lfd):
-    tmp = QUEUE_FILE + ".tmp"
-    with open(tmp, 'w') as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp, QUEUE_FILE)
+    hl.write_json(QUEUE_FILE, data, indent=2,
+                  lock=lfd if isinstance(lfd, hl.SharedLock) else None)
 
 
 # ── Node DB (read-only; owned by hive-daemon) ─────────────────────────────────
@@ -1757,6 +1745,9 @@ def _cycle(probe_cache, final):
     with QueueLock() as lfd:
         queue = load_queue(lfd)
         tasks = queue.get("tasks", {})
+        # hh.load() reads a node_health.json that does not parse as "nothing is
+        # quarantined": stop here, before anything is dispatched on that belief.
+        hl.refuse_if_corrupt(hh.HEALTH_FILE)
         health = hh.load()
         health_changed = False
         quarantined = hh.quarantined_nodes(health)
@@ -3092,10 +3083,21 @@ def scheduler_loop():
     logging.info("hive-sched started (PID %d, host %s)", os.getpid(), socket.gethostname())
     threading.Thread(target=heartbeat_forever, name="heartbeat", daemon=True).start()
     global _last_pass
+    _corrupt_logged = None
     while True:
         try:
             run_one_cycle()
             _last_pass = time.time()
+            _corrupt_logged = None
+        except hl.CorruptFile as e:
+            # Nothing runs, nothing is written, until a person repairs the file; the
+            # heartbeat goes on, so nobody starts a second scheduler meanwhile.
+            if str(e) != _corrupt_logged:
+                logging.error("State file unreadable, cycles suspended: %s", e)
+                _corrupt_logged = str(e)
+            _last_pass = time.time()
+        except hl.LockLost as e:
+            logging.error("Cycle abandoned: %s", e)
         except Exception as e:
             logging.error("Cycle error: %s", e, exc_info=True)
         roll_log()

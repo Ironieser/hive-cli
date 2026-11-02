@@ -991,12 +991,11 @@ reset_health(); reset_sched_state()
 import fcntl as _fc
 _lock_free, _real_lp2 = [], hs.live_probe
 def _probe_checks_lock(jid, **kw):
-    fd = open(hs.QUEUE_LOCK, "w")
-    try:
-        _fc.flock(fd, _fc.LOCK_EX | _fc.LOCK_NB); _lock_free.append(True); _fc.flock(fd, _fc.LOCK_UN)
-    except OSError:
-        _lock_free.append(False)
-    fd.close(); time.sleep(1.0)
+    # queue.lock is held iff its lease directory exists (hive_lock.SharedLock). The
+    # flock used to be tried here with LOCK_NB — the three probe threads then collided
+    # with each other (1 run in 6), not with the scheduler.
+    _lock_free.append(not os.path.exists(hs.QUEUE_LOCK + ".d"))
+    time.sleep(1.0)
     return {"ok": True, "util": 0, "mem_used": 10, "mem_total": 81920, "cuda": "ok", "cuda_detail": ""}
 hs.live_probe = _probe_checks_lock
 wdb({str(700 + i): node(f"p{i}", 72000) for i in range(3)})
@@ -3680,6 +3679,266 @@ chk("a failure through an idle card still quarantines the node",
 reset_health(); wdb({"8003": _cpuh}); _seen.clear()
 chk("a node with only a CPU hold job is not probed", _hcheck("evcQ") == 1 and _seen == [])
 hh.cuda_probe = _cp39; reset_health(); wq({}); wdb({})
+
+# ── queue.lock across nodes (2026-11-02) ─────────────────────────────────────
+# /lustre is mounted `localflock`: flock excluded nothing between a `hive submit` on
+# one node and the scheduler on another. Both wrote queue.json.tmp at 00:47:21; the
+# file renamed into place was the scheduler's queue plus the tail of the CLI's, every
+# reader took it for an empty queue, and the next save would have erased 3,656 tasks.
+print("== queue.lock holds across nodes ==")
+import hive_lock as hl
+import threading as _thL
+_LD = hs.QUEUE_LOCK + ".d"
+
+def _fake_holder(host="othernode", pid=4242, t=None, renew=False):
+    """A queue.lock held by a process on another node (which our flock cannot see)."""
+    os.makedirs(_LD)
+    rec = {"host": host, "pid": pid, "token": "x", "n": 0, "t": t if t is not None else time.time()}
+    json.dump(rec, open(_LD + "/owner", "w"))
+    stop = _thL.Event()
+    def _renew():
+        while not stop.wait(0.2):
+            rec["n"] += 1; rec["t"] = time.time()
+            try:
+                json.dump(rec, open(_LD + "/owner", "w"))
+            except OSError:
+                return
+    if renew:
+        _thL.Thread(target=_renew, daemon=True).start()
+    return stop
+
+def _try_lock(timeout):
+    """Seconds it took to get queue.lock, or None if not within `timeout`."""
+    got = []
+    def _go():
+        t0 = time.time()
+        with hs.QueueLock():
+            got.append(time.time() - t0)
+    th = _thL.Thread(target=_go, daemon=True); th.start(); th.join(timeout)
+    return got[0] if got else None
+
+_lease = hl.LEASE_SECS
+hl.LEASE_SECS = 1.5
+_stop = _fake_holder(renew=True)
+chk("a lock another node holds and renews is waited for, however long",
+    _try_lock(4.0) is None)
+_stop.set(); time.sleep(0.3)
+__import__("shutil").rmtree(_LD)
+time.sleep(0.6)
+chk("...and taken once that node lets it go", not os.path.exists(_LD))
+_dt = _try_lock(3.0)
+chk("a free lock is taken at once and given back", _dt is not None and _dt < 0.5
+    and not os.path.exists(_LD))
+
+_fake_holder()          # holder died: owner never changes again
+_dt = _try_lock(6.0)
+chk("a lock whose owner stops renewing is broken after the lease",
+    _dt is not None and 1.4 <= _dt < 4.0 and not os.path.exists(_LD))
+_dead = _sp.Popen(["true"]); _dead.wait()      # reaped: its pid is free
+_fake_holder(host=hl.HOST, pid=_dead.pid)
+_dt = _try_lock(1.0)
+chk("a lock held by a dead process on this node is broken at once", _dt is not None)
+_fake_holder(t=time.time() - 2 * hl.ABANDONED_SECS)
+_dt = _try_lock(1.0)
+chk("a lock last renewed long ago is broken at once", _dt is not None)
+chk("no lock directory or grave is left behind",
+    not [f for f in os.listdir(hs.HIVE_DIR) if f.startswith("queue.lock.d")])
+hl.LEASE_SECS = _lease
+
+print("== queue.lock: red team, 2026-11-02 ==")
+# Two waiters judged the same dead lock; the faster broke it and holds a fresh one.
+# The slower one's break must not move that fresh lock away.
+_fake_holder(); _dead_raw = open(_LD + "/owner").read()
+_fake = json.loads(_dead_raw)
+_fake["t"] = time.time() - 2 * hl.ABANDONED_SECS
+json.dump(_fake, open(_LD + "/owner", "w")); _dead_raw = open(_LD + "/owner").read()
+with hs.QueueLock() as _w2:
+    hl.SharedLock(hs.QUEUE_LOCK)._break(_dead_raw, _fake, "test")   # the late breaker
+    _ok = True
+    try:
+        _w2.check()
+    except hl.LockLost:
+        _ok = False
+    chk("a late breaker leaves the fresh holder's lock alone", _ok and os.path.exists(_LD))
+# A holder renewed between a waiter's look and its break: the break is called off.
+_stop = _fake_holder(renew=True); _old = open(_LD + "/owner").read(); time.sleep(0.5)
+hl.SharedLock(hs.QUEUE_LOCK)._break(_old, json.loads(_old), "test")
+chk("a lock renewed since the waiter looked is not broken", os.path.exists(_LD))
+_stop.set(); time.sleep(0.3); __import__("shutil").rmtree(_LD)
+# A breaker that died holding its turn does not block breaking for good.
+os.mkdir(_LD + ".break"); _fake_holder(t=time.time() - 2 * hl.ABANDONED_SECS)
+_bs = hl.BREAKER_STALE_SECS; hl.BREAKER_STALE_SECS = 0.5
+_dt = _try_lock(5.0)
+chk("a dead breaker's turn is cleared and the dead lock broken", _dt is not None
+    and not os.path.exists(_LD + ".break"))
+hl.BREAKER_STALE_SECS = _bs
+# A read error is no evidence: check() retries, the lock is kept, no cycle is lost.
+_r2 = hl._read2
+with hs.QueueLock() as _lk:
+    _fails = [2]
+    def _flaky(path, tries=3):
+        if path.endswith("/owner") and _fails[0] > 0:
+            _fails[0] -= 1
+            return None
+        return _r2(path, tries)
+    hl._read2 = _flaky
+    _ok = True
+    try:
+        _lk.check()
+    except hl.LockLost:
+        _ok = False
+    hl._read2 = _r2
+    chk("a lock that cannot be read for a moment is still ours", _ok and not _lk._lost)
+# A lock this process could not give back is taken again at once, not after the lease.
+_lk = hs.QueueLock(); _lk.__enter__()
+hl._read2 = lambda path, tries=3: None if path.endswith("/owner") else _r2(path, tries)
+_lk.__exit__(None, None, None); hl._read2 = _r2
+chk("(a lock whose release could not be confirmed is left behind)", os.path.exists(_LD))
+_dt = _try_lock(2.0)
+chk("...and this process takes it back at once", _dt is not None and _dt < 1.0
+    and not os.path.exists(_LD))
+
+# Round 2. A waiter that timed an earlier `.break` must not take a NEW one for stale.
+_w = hl.SharedLock(hs.QUEUE_LOCK); _brk = _LD + ".break"
+os.mkdir(_brk); _w._clear_stale_breaker(_brk); os.rmdir(_brk)
+_bs = hl.BREAKER_STALE_SECS; hl.BREAKER_STALE_SECS = 0.3; time.sleep(0.5)
+os.mkdir(_brk); _w._clear_stale_breaker(_brk)
+chk("a fresh .break turn is not cleared as stale on sight", os.path.exists(_brk))
+os.rmdir(_brk); hl.BREAKER_STALE_SECS = _bs
+# An owner that can never be read is broken after a lease, not waited on for good.
+hl.LEASE_SECS = 1.0
+os.makedirs(_LD + "/owner")              # open() on it fails: unreadable for good
+_dt = _try_lock(5.0)
+chk("a lock whose owner cannot ever be read is broken after the lease",
+    _dt is not None and not os.path.exists(_LD))
+hl.LEASE_SECS = _lease
+# A release that stalled past the lease and moved the NEXT holder's lock puts it back.
+_h = hs.QueueLock(); _h.__enter__(); _h._stop.set(); _h._thread.join()
+_st = _h._state
+os.rename(_LD, _LD + ".x"); __import__("shutil").rmtree(_LD + ".x")
+_fake_holder()                          # the next holder (lock broken while H stalled)
+_h._state = lambda tries=3: "mine"      # H looked before the break, renames after
+_h._thread = None; _h.__exit__(None, None, None)
+chk("a late release gives the next holder's lock back",
+    os.path.exists(_LD) and json.load(open(_LD + "/owner"))["host"] == "othernode")
+__import__("shutil").rmtree(_LD)
+
+# node_health.json that does not parse: load() says "nothing quarantined" for the
+# readers, but nobody may save that over it.
+_hraw = '{"nodes": {"evcX": {"state": "quarantined"'
+open(hh.HEALTH_FILE, "w").write(_hraw)
+_raised = False
+try:
+    hh.save(hh.load())
+except hl.CorruptFile:
+    _raised = True
+chk("hh.save refuses to overwrite a node_health.json that does not parse",
+    _raised and open(hh.HEALTH_FILE).read() == _hraw)
+wq({"1": task(1)}); wdb({"700": node("evcX", 72000)}); _raised = False
+try:
+    hs.run_one_cycle()
+except hl.CorruptFile:
+    _raised = True
+chk("...and a scheduler cycle stops on it: no dispatch to a node that may be quarantined",
+    _raised and open(hh.HEALTH_FILE).read() == _hraw and rq()["1"]["state"] == "pending")
+open(hh.EXCL_FILE, "w").write("{broken")
+_raised = False
+try:
+    hh.track_excludes("123", ["evcX"])
+except hl.CorruptFile:
+    _raised = True
+chk("pool_excludes.json that does not parse is not overwritten either",
+    _raised and open(hh.EXCL_FILE).read() == "{broken")
+open(hh.HEALTH_FILE, "w").write(_hraw)
+_r = _sp.run([sys.executable, os.path.join(LIB, "hive-health"), "list"],
+             capture_output=True, text=True, env=dict(os.environ, HIVE_DIR=hs.HIVE_DIR))
+chk("hive health list says the file is broken instead of 'no records'",
+    _r.returncode == 3 and "not valid JSON" in _r.stderr)
+os.remove(hh.EXCL_FILE); reset_health(); wq({}); wdb({})
+
+# A submit whose save is refused leaves no "submit" event (its id is not taken).
+_sq = hq.save_queue
+def _refuse(*a, **k):
+    raise hl.LockLost("test")
+hq.save_queue = _refuse
+_nev = len(open(ev.EVENTS_FILE).read().splitlines()) if os.path.exists(ev.EVENTS_FILE) else 0
+try:
+    _sub(name="refused")
+except hl.LockLost:
+    pass
+hq.save_queue = _sq
+_nev2 = len(open(ev.EVENTS_FILE).read().splitlines()) if os.path.exists(ev.EVENTS_FILE) else 0
+chk("a submit whose save is refused records no submit event", _nev2 == _nev)
+wq({})
+
+# A writer whose lock was broken (it stalled past the lease) writes nothing.
+wq({"1": task(1)}); _before = open(hs.QUEUE_FILE).read()
+_raised = False
+try:
+    with hs.QueueLock() as _lk:
+        _q = hs.load_queue(_lk); _q["tasks"]["2"] = task(2)
+        os.rename(_LD, _LD + ".stolen"); _fake_holder()     # someone broke it and took it
+        hs.save_queue(_q, _lk)
+except hl.LockLost:
+    _raised = True
+chk("save_queue under a lock that was taken away raises LockLost",
+    _raised and open(hs.QUEUE_FILE).read() == _before)
+chk("...and leaves the new holder's lock alone",
+    json.load(open(_LD + "/owner"))["host"] == "othernode")
+__import__("shutil").rmtree(_LD); __import__("shutil").rmtree(_LD + ".stolen")
+chk("no temp file is left behind by a refused write",
+    not [f for f in os.listdir(hs.HIVE_DIR) if f.startswith("queue.json.") and f.endswith(".tmp")])
+
+# Two processes that cannot see each other's flock (= two nodes under localflock)
+# increment one counter 150 times each under SharedLock: no update is lost.
+_ctr = os.path.join(hs.HIVE_DIR, "ctr.json"); json.dump({"n": 0}, open(_ctr, "w"))
+_worker = f"""
+import json, sys, fcntl
+sys.path.insert(0, {LIB!r})
+import hive_lock as hl
+hl.fcntl.flock = lambda *a: None          # this "node" does not see the other's flock
+for _ in range(150):
+    with hl.SharedLock({hs.QUEUE_LOCK!r}) as lk:
+        d = json.load(open({_ctr!r})); d["n"] += 1
+        hl.write_json({_ctr!r}, d, lock=lk)
+"""
+_ps = [_sp.Popen([sys.executable, "-c", _worker]) for _ in range(2)]
+_rcs = [p.wait(120) for p in _ps]
+chk("two writers that share no flock lose no update (300 of 300)",
+    _rcs == [0, 0] and json.load(open(_ctr))["n"] == 300)
+
+# A queue.json that does not parse is an error, never an empty queue.
+print("== a corrupt queue.json is never read as empty ==")
+wq({"1": task(1), "2": task(2, state="running", node="x", jid="1")})
+_good = open(hs.QUEUE_FILE).read()
+open(hs.QUEUE_FILE, "w").write(_good + 'e",\n "name": "tail of another write"\n}\n')
+_bad = open(hs.QUEUE_FILE).read()
+_raised = False
+try:
+    hs.load_queue(None)
+except hl.CorruptFile:
+    _raised = True
+chk("hive-sched load_queue raises CorruptFile", _raised)
+_raised = False
+try:
+    hs.run_one_cycle()
+except hl.CorruptFile:
+    _raised = True
+chk("a scheduler cycle stops on it and writes nothing",
+    _raised and open(hs.QUEUE_FILE).read() == _bad)
+_r = _sp.run([sys.executable, os.path.join(LIB, "hive-queue"), "submit", "true"],
+             capture_output=True, text=True, env=dict(os.environ, HIVE_DIR=hs.HIVE_DIR))
+chk("hive submit refuses (exit 3), says why, and leaves the file as it was",
+    _r.returncode == 3 and "not valid JSON" in _r.stderr and "Traceback" not in _r.stderr
+    and open(hs.QUEUE_FILE).read() == _bad)
+_r = _sp.run([sys.executable, os.path.join(LIB, "hive-queue"), "list"],
+             capture_output=True, text=True, env=dict(os.environ, HIVE_DIR=hs.HIVE_DIR))
+chk("hive list says the queue is unreadable instead of 'No tasks found'",
+    _r.returncode == 3 and "No tasks" not in _r.stdout and "not valid JSON" in _r.stderr)
+os.remove(hs.QUEUE_FILE)
+chk("a queue.json that does not exist is still a new, empty queue",
+    hs.load_queue(None)["tasks"] == {})
+wq({})
 
 print(f"\nPYTHON SUITE: {P['pass']} passed, {P['fail']} failed")
 sys.exit(1 if P["fail"] else 0)

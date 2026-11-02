@@ -28,6 +28,8 @@
 | `hive nodes` looks stale (`node!`, old "last polled") | `hive poll` | forces a poll; dispatch never trusts the table alone |
 | `hive submit` errors "cmd must not contain srun" | — | drop the `srun` prefix; hive dispatches itself |
 | Same command works on one node, dies at `torch.cuda.set_device` on another | `hive health check NODE` | node fault; report it |
+| Any `hive` command exits 3: `queue.json is not valid JSON` | — | hive stopped writing (the scheduler suspends its cycles too) so no task is lost. Don't delete or hand-edit the file and don't resubmit; report it (`hive feedback submit`) — the owner restores it |
+| A command pauses, then `hive: waiting for queue.lock (held by NODE pid N)` | — | another node holds the queue lock. A dead holder's lock is broken after 60 s by itself; don't remove `~/.hive/queue.lock.d` by hand |
 
 ## Scheduler health
 

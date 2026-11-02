@@ -24,6 +24,7 @@ LIBEXEC_DIR = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, LIBEXEC_DIR)
 import hive_health as hh   # noqa: E402
 import hive_events as ev   # noqa: E402
+import hive_lock as hl     # noqa: E402
 
 HIVE_DIR   = hh.HIVE_DIR
 QUEUE_LOCK = os.path.join(HIVE_DIR, "queue.lock")
@@ -34,17 +35,10 @@ C_RESET = "\033[0m"; C_BOLD = "\033[1m"; C_GREEN = "\033[32m"
 C_YELLOW = "\033[33m"; C_RED = "\033[31m"; C_DIM = "\033[2m"
 
 
-class QueueLock:
-    """Same lock every writer of the health file holds (scheduler cycle, this CLI)."""
-    def __enter__(self):
-        os.makedirs(HIVE_DIR, exist_ok=True)
-        self._fd = open(QUEUE_LOCK, "w")
-        fcntl.flock(self._fd, fcntl.LOCK_EX)
-        return self
-
-    def __exit__(self, *_):
-        fcntl.flock(self._fd, fcntl.LOCK_UN)
-        self._fd.close()
+def QueueLock():
+    """Same lock every writer of the health file holds (scheduler cycle, this CLI) —
+    across nodes, see hive_lock.py."""
+    return hl.SharedLock(QUEUE_LOCK)
 
 
 def _ago(epoch):
@@ -260,8 +254,14 @@ def build_parser():
 def main():
     args = build_parser().parse_args()
     cmd = args.command or "list"
+    # hh.load() reads a file that does not parse as "no records": say so instead.
+    hl.refuse_if_corrupt(hh.HEALTH_FILE)
     {"list": cmd_list, "report": cmd_report, "clear": cmd_clear, "check": cmd_check}[cmd](args)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (hl.CorruptFile, hl.LockLost) as e:
+        print(f"hive health: {e}", file=sys.stderr)
+        sys.exit(3)

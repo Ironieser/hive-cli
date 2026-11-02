@@ -500,20 +500,11 @@ def valid_node_name(name):
     return bool(NODE_NAME_RE.match(str(name or "")))
 
 
-class ExcludesLock:
+def ExcludesLock():
     """Serialises read-modify-write of pool_excludes.json between `hive pool add` and
-    the scheduler's sync thread."""
-    def __enter__(self):
-        import fcntl
-        os.makedirs(HIVE_DIR, exist_ok=True)
-        self._fd = open(EXCL_FILE + ".lock", "w")
-        fcntl.flock(self._fd, fcntl.LOCK_EX)
-        return self
-
-    def __exit__(self, *_):
-        import fcntl
-        fcntl.flock(self._fd, fcntl.LOCK_UN)
-        self._fd.close()
+    the scheduler's sync thread — on different nodes, too (hive_lock.py)."""
+    import hive_lock
+    return hive_lock.SharedLock(EXCL_FILE + ".lock")
 
 
 EXCL_KEEP_SECS = 900     # an entry this young is kept even if its job is not (yet)
@@ -551,10 +542,9 @@ def load_hive_excludes():
 
 
 def save_hive_excludes(data):
-    tmp = EXCL_FILE + f".{os.getpid()}.tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f)
-    os.replace(tmp, EXCL_FILE)
+    import hive_lock      # never over a file that did not parse (it was read as {})
+    hive_lock.refuse_if_corrupt(EXCL_FILE)
+    hive_lock.write_json(EXCL_FILE, data)
 
 
 def sync_pending_excludes(nodes):
@@ -604,7 +594,7 @@ def sync_pending_excludes(nodes):
                 if jid not in jobs and time.time() - fresh.get(jid, {}).get("t", 0) > EXCL_KEEP_SECS:
                     fresh.pop(jid, None)             # started or gone
             save_hive_excludes(fresh)
-    except OSError:
+    except (OSError, RuntimeError):     # RuntimeError: hive_lock.CorruptFile
         pass
     return done
 
@@ -934,11 +924,12 @@ def load():
 
 
 def save(data):
+    import hive_lock      # host+pid temp name: pids repeat across nodes
     os.makedirs(HIVE_DIR, exist_ok=True)
-    tmp = HEALTH_FILE + f".{os.getpid()}.tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp, HEALTH_FILE)
+    # load() reads a file that does not parse as "no node is quarantined"; saving that
+    # would erase every quarantine, ban and release record. Refuse instead.
+    hive_lock.refuse_if_corrupt(HEALTH_FILE)
+    hive_lock.write_json(HEALTH_FILE, data, indent=2)
 
 
 # ── Slow nodes ───────────────────────────────────────────────────────────────

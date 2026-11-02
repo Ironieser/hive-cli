@@ -244,8 +244,8 @@ def cmd_add(args):
             if m and auto_added:
                 try:
                     hh.track_excludes(m.group(1), auto_added)
-                except OSError:
-                    pass
+                except (OSError, RuntimeError) as e:     # RuntimeError: CorruptFile
+                    print(f"  could not record hive's exclusions: {e}", file=sys.stderr)
         else:
             print(f"  {C_RED}✗{C_RESET} {result.stderr.strip()}", file=sys.stderr)
 
