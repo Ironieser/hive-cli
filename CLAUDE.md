@@ -257,8 +257,17 @@ left in the install dir and excludes `feedback/inbox/` from its `rsync --delete`
 - **Placement is decided, then committed.** `find_slot()` says where a task can run and
   reserves its cards, `commit()` dispatches, `release()` gives a reservation back. A
   multi-node task (`gang_size`; members are an array, `array_index` = rank) places
-  ALL members through `find_slot(avoid_nodes=…)` or releases every reservation; a
-  member that fails, is cancelled or is requeued ends the gang (`abort_broken_gangs`).
+  ALL members through `find_slot(avoid_nodes=…, only_partition=…, only_node=…)` or
+  releases every reservation; a member that fails, is cancelled or is requeued ends the
+  gang (`abort_broken_gangs`). **A gang is one partition** (highgpu+normal measured
+  6.4 GB/s vs 15.7 for highgpu alone), and **`--same-node` is one node** (it meant
+  "may share" and spread members, feedback #41); groups are tried in
+  `prefer_partitions` order, and pass 1 stops at the first group it asks probes for.
+  Members sharing a node get `gang_node_shared` → the wrapper exports
+  `NCCL_P2P_DISABLE=1 NCCL_CUMEM_ENABLE=0` (two hold jobs = two cgroups: NCCL picks
+  P2P/cuMem to a card it cannot open and dies, `invalid device ordinal`), plus
+  `"gang_env"` from pool_config.json (cluster-specific, here GDR off); all only if unset.
+  NVLink is only ever used INSIDE one hold job (`--gpus N`).
 - **Preemption is opt-in on both sides and is a requeue, not a cancel.** The victim
   gets `cancel_requested` + `preempted_by`; the cancel branch of step (1) turns that
   into `pending`. Never pick a victim of equal priority, a gang member, or one that

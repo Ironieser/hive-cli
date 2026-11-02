@@ -72,7 +72,7 @@ hive submit [--name NAME] [--est-runtime DUR|auto] [--need-mb MiB] [--gpus N] [-
 | `--max-running` | `$HIVE_MAX_RUNNING` | cap on the **owner**: while any pending or running task of the owner carries a cap, at most that many (the lowest, if they differ) of the owner's tasks run at once — also the ones submitted without the flag (`owner_limit`). Needs an owner |
 | `--allow-slow` / `--no-slow` | by estimate | whether the task may run on a **SLOW** node (works, but CUDA needs minutes to initialise — measured 146 s vs 4 s — then runs at its normal rate). Default: allowed when `--est-runtime` ≥ 1 h. Slow nodes are only used after every faster node |
 | `--nodes` | — | multi-node task, 2–16 members. See [Multi-node tasks](#multi-node-tasks). Not with `--array`, `--preempt`, `--preemptible`, `--gpus 0` |
-| `--same-node` | no | with `--nodes`: members may share a node, each with GPUs of its own |
+| `--same-node` | no | with `--nodes`: ALL members on one node, each in its own hold job |
 | `--preemptible` | no | the task may be stopped and **requeued** (it starts afresh; at most 5 times) when a `--preempt` task of strictly higher priority finds no node. Pending reason afterwards: `preempted` |
 | `--preempt` | no | when no node is free, stop ONE running `--preemptible` task of **strictly lower priority** whose node this task can use — so give it a `--priority` above 0. The freed node is kept for it. Shows `preempting` until it has the node. `--no-preempt` / `--no-preemptible` override a `.hive` file |
 | `--begin` | — | earliest start: a delay (`2h`), a date and time (`2026-10-01T08:00`) or a time of day (`08:00`, tomorrow if past). A bare number or a time in the past is an error. `waiting_for_begin` until then |
@@ -162,7 +162,8 @@ hive submit --name ddp --nodes 4 --est-runtime 6h \
 hive wait --array 300
 ```
 
-The command runs once per member, on N **different nodes**, all started in the same
+The command runs once per member, on N **different nodes of one partition** (never
+highgpu and normal mixed: the slowest member sets the pace), all started in the same
 scheduler cycle or not at all (`waiting_for_gang` until N nodes are free at once).
 `HIVE_GANG_HOSTS` lists the nodes in rank order. hive starts the processes; connecting
 them (rank 0 listening, the others joining) is the command's job. If one member fails, is
@@ -173,9 +174,18 @@ code 126. A multi-node task is never restarted in part. `hive wait ID`, `hive ho
 
 **Cards of different hold jobs on one node.** SLURM shows a job only its own GPUs, so no
 single process can use the cards of two hold jobs, even on the same node. Two processes
-can: `--nodes 2 --same-node` starts one member in each hold job, and they work together
-like on two nodes. For one process with several cards, the hold job itself must own them
-(`--gres=gpu:N` in the pool preset), then `--gpus N`.
+can: `--nodes 2 --same-node` starts all members on ONE node, one in each hold job. They
+talk through host memory, **not NVLink** (each cgroup hides the other card); hive sets
+`NCCL_P2P_DISABLE=1 NCCL_CUMEM_ENABLE=0` for them, without which NCCL dies with
+`invalid device ordinal`. For NVLink, the hold job itself must own the cards
+(`--gres=gpu:N` in the pool preset), then `--gpus N` and `torchrun --nproc_per_node N`
+inside one task; `--nodes M --gpus N` then gives NVLink inside each node and the network
+between them.
+
+**NCCL settings.** Everything hive exports for a member is a default: a value the
+command sets wins. `"gang_env"` in `pool_config.json` adds cluster-specific ones — e.g.
+`{"NCCL_NET_GDR_LEVEL": "LOC"}` where GPUDirect RDMA does not work (an inter-node
+all-reduce that connects `via NET/IB/…/GDRDMA` and then hangs).
 
 ### CPU tasks
 

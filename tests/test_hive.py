@@ -2094,6 +2094,102 @@ chk("without --same-node the same pool is not enough",
     {rq()[k].get("pending_reason") for k in ("1030", "1031")} == {"waiting_for_gang"})
 for k in (1030, 1031): _rc(hq.cmd_cancel, _apR.Namespace(id=k, array=None, force=True))
 
+# 2026-11-02: one partition per gang, --same-node = one node, NCCL set up per placement.
+print("== gangs: one partition, --same-node = one node, NCCL env ==")
+_lp_g, _pc_g = hs.live_probe, os.path.join(hs.HIVE_DIR, "pool_config.json")
+_cfg_g = json.load(open(_pc_g)) if os.path.exists(_pc_g) else {}
+json.dump(dict(_cfg_g, prefer_partitions=["highgpu"], gang_env={"NCCL_NET_GDR_LEVEL": "LOC"}),
+          open(_pc_g, "w"))
+hs.live_probe = lambda jid, **kw: _ok()
+def _pn(name, part):
+    return dict(node(name, 72000), partition=part)
+def _gang(nid, **kw):
+    json.dump({"version": 1, "next_id": nid, "tasks": {}}, open(hs.QUEUE_FILE, "w"))
+    _rc(hq.cmd_submit, _nsR(name="g", nodes=2, cmd_or_file=
+        'echo "ENV p2p=${NCCL_P2P_DISABLE-unset} cumem=${NCCL_CUMEM_ENABLE-unset} '
+        'gdr=${NCCL_NET_GDR_LEVEL-unset}"; sleep 1', **kw))
+    for _ in range(2):
+        hs.run_one_cycle(); time.sleep(0.3)
+    return rq()
+def _settle(q):
+    time.sleep(1.2); hs.run_one_cycle()
+    for k in q:
+        if rq()[k]["state"] in ("pending", "running"):
+            _rc(hq.cmd_cancel, _apR.Namespace(id=int(k), array=None, force=True))
+reset_health(); reset_sched_state()
+wdb({"700": _pn("h1", "highgpu"), "701": _pn("n1", "normal"), "702": _pn("n2", "normal")})
+q = _gang(1100)
+chk("highgpu + normal is not a gang: one highgpu node, two normal -> the two normal",
+    sorted(q[k].get("node") for k in ("1100", "1101")) == ["n1", "n2"])
+_settle(q)
+wdb({"700": _pn("h1", "highgpu"), "701": _pn("n1", "normal"), "702": _pn("h2", "highgpu")})
+q = _gang(1110)
+chk("...and with two of each kind the preferred partition is taken",
+    sorted(q[k].get("node") for k in ("1110", "1111")) == ["h1", "h2"])
+_lg = open(q["1110"]["log"]).read()
+chk("members on different nodes: gang_env applied, no P2P/cuMem override",
+    "ENV p2p=unset cumem=unset gdr=LOC" in _lg)
+_settle(q)
+wdb({"700": _pn("h1", "highgpu"), "701": _pn("n1", "normal")})
+_pr3.clear(); hs.live_probe = lambda jid, **kw: (_pr3.append(jid), _ok())[1]
+q = _gang(1120)
+chk("one node per partition: the gang waits, and nothing is probed for it",
+    {q[k].get("pending_reason") for k in ("1120", "1121")} == {"waiting_for_gang"} and _pr3 == [])
+_settle(q); hs.live_probe = lambda jid, **kw: _ok()
+# --same-node: y and z have one free hold job each and sort first; x has two.
+wdb({"700": _pn("y", "highgpu"), "701": _pn("z", "highgpu"),
+     "702": _pn("x", "highgpu"), "703": _pn("x", "highgpu")})
+q = _gang(1130, same_node=True)
+chk("--same-node puts both members on the one node with two free hold jobs (#41)",
+    [q[k].get("node") for k in ("1130", "1131")] == ["x", "x"]
+    and q["1130"].get("gang_hosts") == "x,x")
+_lg = open(q["1130"]["log"]).read()
+chk("members sharing a node get NCCL_P2P_DISABLE=1 NCCL_CUMEM_ENABLE=0 (+ gang_env)",
+    "ENV p2p=1 cumem=0 gdr=LOC" in _lg)
+_settle(q)
+wdb({"700": _pn("y", "highgpu"), "701": _pn("z", "highgpu")})
+q = _gang(1140, same_node=True)
+chk("--same-node with no node holding two free hold jobs: waits, never spreads",
+    {q[k].get("pending_reason") for k in ("1140", "1141")} == {"waiting_for_gang"}
+    and {q[k]["state"] for k in ("1140", "1141")} == {"pending"})
+_settle(q)
+wdb({"700": _pn("x", "highgpu"), "701": _pn("x", "highgpu")})
+json.dump({"version": 1, "next_id": 1150, "tasks": {}}, open(hs.QUEUE_FILE, "w"))
+_rc(hq.cmd_submit, _nsR(name="g", nodes=2, same_node=True, cmd_or_file=
+    'NCCL_P2P_DISABLE=0; echo "ENV p2p=$NCCL_P2P_DISABLE"; sleep 1'))
+for _ in range(2):
+    hs.run_one_cycle(); time.sleep(0.3)
+q = rq()
+chk("a value the command sets itself wins over hive's default (it runs after the export)",
+    "ENV p2p=0" in open(q["1150"]["log"]).read())
+_settle(q)
+# red team, 2026-11-02: a group a member finds nothing in must not hold up the next one.
+_pr3.clear(); hs.live_probe = lambda jid, **kw: (_pr3.append(jid), _ok())[1]
+wdb({"700": _pn("h1", "highgpu"), "701": dict(_pn("h2", "highgpu"), time_left_secs=3600),
+     "702": _pn("n1", "normal"), "703": _pn("n2", "normal")})
+q = _gang(1160, est_runtime="4h")
+chk("highgpu has one node with walltime for a 4h gang: it goes to normal, not waits",
+    sorted(q[k].get("node") or "" for k in ("1160", "1161")) == ["n1", "n2"])
+_settle(q)
+wdb({"700": _pn("x", "highgpu"), "701": dict(_pn("x", "highgpu"), gpu=[], cpu_only=True, status="cpu"),
+     "702": _pn("y", "highgpu"), "703": _pn("y", "highgpu")})
+q = _gang(1170, same_node=True)
+chk("--same-node: a CPU hold job is no card — the members go to y, not wait on x",
+    [q[k].get("node") for k in ("1170", "1171")] == ["y", "y"])
+_settle(q); hs.live_probe = lambda jid, **kw: _ok()
+wdb({"700": dict(_pn("a", "highgpu"), partition=None), "701": _pn("b", "normal")})
+q = _gang(1180)
+chk("a hold job whose partition is unknown is a group of its own: no spread through it",
+    {q[k]["state"] for k in ("1180", "1181")} == {"pending"})
+_settle(q)
+chk("gang_env ignores names that are not variable names, and values with a NUL",
+    hs.gang_env({}) == {"NCCL_NET_GDR_LEVEL": "LOC"}
+    and (json.dump(dict(_cfg_g, gang_env={"A B": "1", "N": "a\u0000b", "OK": "2"}), open(_pc_g, "w"))
+         or hs.gang_env({}) == {"OK": "2"}))
+json.dump(dict(_cfg_g, gang_env={"T": True, "U": "1"}), open(_pc_g, "w"))
+chk("...and booleans", hs.gang_env({}) == {"U": "1"})
+json.dump(_cfg_g, open(_pc_g, "w")); hs.live_probe = _lp_g; wdb({}); wq({})
+
 # B1 — autoscale. It counts hold jobs by asking SLURM, and does nothing when unsure.
 C = {"preset": "highgpu", "min_nodes": 4, "max_nodes": 6, "time": "7-00:00:00",
      "renew_before": 12 * 3600, "until": "2099-01-01"}

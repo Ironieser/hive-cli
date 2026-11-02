@@ -1254,9 +1254,10 @@ def _submit(args, out):
     if gang:
         print(f"Submitted multi-node task #{array_id}: {gang} members "
               f"(ids {created[0]}-{created[-1]}){owner_s}")
-        print(f"  they start together, each on "
-              + ("its own hold job (the same node is fine)" if same_node else "its own node")
-              + "; every member runs the command "
+        print(f"  they start together, "
+              + ("all on ONE node, each in its own hold job" if same_node
+                 else "each on a node of its own")
+              + ", all in one partition; every member runs the command "
               f"with $HIVE_GANG_RANK (0..{gang - 1}), $HIVE_GANG_SIZE and $HIVE_GANG_HOSTS")
         print(f"  if one member fails the others are stopped · hive wait --array {array_id} · "
               f"hive cancel --array {array_id}")
@@ -2198,12 +2199,14 @@ def build_parser():
                     help="Never run on a slow node, however long the task")
     ps.add_argument("--nodes", type=int, metavar="N",
                     help="Multi-node task: N members that start together, each on a node of "
-                         "its own, all running the command with $HIVE_GANG_RANK / "
-                         "$HIVE_GANG_SIZE / $HIVE_GANG_HOSTS. If one fails the rest is stopped")
+                         "its own, all in ONE partition, all running the command with "
+                         "$HIVE_GANG_RANK / $HIVE_GANG_SIZE / $HIVE_GANG_HOSTS. If one fails "
+                         "the rest is stopped")
     ps.add_argument("--same-node", dest="same_node", action="store_true", default=None,
-                    help="With --nodes: the members may share a node, as long as each has "
-                         "its own GPUs. For several 1-GPU hold jobs on one node, whose cards "
-                         "no single process can see together")
+                    help="With --nodes: ALL members on one node, each in its own hold job "
+                         "(several 1-GPU hold jobs of one node used together). NCCL then "
+                         "goes through host memory, not NVLink: for NVLink use one hold "
+                         "job with N cards and --gpus N")
     ps.add_argument("--no-preempt", dest="preempt", action="store_false", default=None,
                     help="Override `#HIVE preempt=yes` of the file")
     ps.add_argument("--no-preemptible", dest="preemptible", action="store_false", default=None,

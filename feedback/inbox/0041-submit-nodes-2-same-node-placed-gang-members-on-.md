@@ -2,13 +2,15 @@
 id: 41
 title: submit --nodes 2 --same-node placed gang members on different nodes (16477 evc27
 severity: medium
-status: open
+status: done
 tags: []
 submitter: si384883
 hive_version: 0.4.0
 task_ids: []
 created: 2026-10-31T11:21:19
+updated: 2026-11-02T12:18:37
 source: cli
+triage_note: --same-node now means one node (place_gang groups); gangs stay in one partition
 ---
 
 submit --nodes 2 --same-node placed gang members on different nodes (16477 evc27 / 16478 evc43) although several nodes had two idle hold jobs; --nodelist <node> was needed (16481)

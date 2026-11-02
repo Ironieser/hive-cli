@@ -9,6 +9,7 @@ Monitors running tasks via heartbeat files under ~/.hive/heartbeat/.
 import fcntl
 import json
 import logging
+import re
 import os
 import select
 import shlex
@@ -1124,6 +1125,33 @@ def cpu_tasks_on_gpu():
     return pool_setting("cpu_tasks_on_gpu", False) is True
 
 
+# NCCL for a multi-node task. Members that share a node sit in two hold jobs, i.e.
+# two cgroups that each show only their own card: NCCL still finds the peer through
+# the topology, picks P2P (NVLink on highgpu) or cuMem-backed SHM, and dies with
+# "invalid device ordinal" (measured 2026-11-02, NCCL 2.27, two hold jobs on evc103).
+# Plain host-memory SHM works: 28 GB/s. This holds wherever SLURM confines GPUs by
+# cgroup, so it is a default. Cluster-specific settings go in pool_config.json
+# "gang_env" (here: GPUDirect RDMA hangs every inter-node all-reduce, so
+# {"NCCL_NET_GDR_LEVEL": "LOC"}). A value the command itself sets wins.
+GANG_SHARED_NODE_ENV = {"NCCL_P2P_DISABLE": "1", "NCCL_CUMEM_ENABLE": "0"}
+_ANY = object()          # find_slot(only_partition=_ANY): no partition filter
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+
+def gang_env(task):
+    """{name: value} the wrapper exports for a gang member."""
+    env = {}
+    cfg = pool_setting("gang_env", None)
+    if isinstance(cfg, dict):
+        for k, v in cfg.items():
+            if _ENV_NAME_RE.match(str(k)) and isinstance(v, (str, int, float)) \
+                    and not isinstance(v, bool) and "\0" not in str(v):
+                env[str(k)] = str(v)
+    if task.get("gang_node_shared"):
+        env.update(GANG_SHARED_NODE_ENV)
+    return env
+
+
 def alive_probe(slurm_jobid):
     """Can a step be started in this hold job at all? The verify-before-dispatch of a
     hold job without a GPU: no nvidia-smi, no CUDA, never a fault of the node."""
@@ -1397,6 +1425,11 @@ def dispatch_task(task, slurm_jobid, node_name):
         env_line += (f"export HIVE_GANG_SIZE={q(str(task['gang_size']))} "
                      f"HIVE_GANG_RANK={q(str(task.get('array_index') or 0))} "
                      f"HIVE_GANG_HOSTS={q(str(task.get('gang_hosts') or ''))}\n")
+        # Exported whatever the scheduler's own environment says (srun hands it to the
+        # step, and it is that of whichever shell started the scheduler); the command
+        # runs after this, so a value it sets itself still wins.
+        for k_, v_ in gang_env(task).items():
+            env_line += f"export {k_}={q(v_)}\n"
     if task.get("array_index") is not None:
         env_line += (f"export HIVE_ARRAY_ID={q(str(task.get('array_id')))} "
                      f"HIVE_ARRAY_INDEX={q(str(task['array_index']))}\n")
@@ -2367,7 +2400,7 @@ def _cycle(probe_cache, final):
                 notify(task, "finish")
         pending = [t for t in pending if t["state"] == "pending"]
 
-        def find_slot(task, avoid_nodes=frozenset()):
+        def find_slot(task, avoid_nodes=frozenset(), only_partition=_ANY, only_node=None):
             """Where `task` can run now: (choice, None), its cards reserved in
             `used_slots` — or (None, why not). Nothing is dispatched here; `commit`
             does that. Node-level rejections drop the hold job from `candidates`
@@ -2456,8 +2489,12 @@ def _cycle(probe_cache, final):
                     i += 1
                     continue
 
-                # A gang (multi-node task) takes every member to a node of its own.
-                if info.get("node") in avoid_nodes:
+                # A gang (multi-node task) takes every member to a node of its own,
+                # all in one partition — with --same-node, all on one node.
+                if info.get("node") in avoid_nodes \
+                        or (only_partition is not _ANY
+                            and info.get("partition") != only_partition) \
+                        or (only_node is not None and info.get("node") != only_node):
                     reason = "waiting_for_gang"
                     i += 1
                     continue
@@ -2805,9 +2842,17 @@ def _cycle(probe_cache, final):
                 changed = True
 
         def place_gang(first):
-            """All members of a multi-node task, or none (checklist B5). Each takes a
-            node of its own; the cards are reserved member by member and given back
-            if one of them finds nothing."""
+            """All members of a multi-node task, or none (checklist B5). The cards
+            are reserved member by member and given back if one of them finds
+            nothing.
+
+            All members go to ONE partition: a gang runs at the pace of its slowest
+            member, and measured on this cluster (2026-11-02, NCCL all-reduce) a
+            highgpu pair did 15.7 GB/s, a normal pair 6.7, and highgpu+normal 6.4 —
+            the PCIe node's single NIC sets the pace. With --same-node all members
+            go to ONE node (feedback #41: it used to mean "may share a node", and
+            members landed on two nodes although several had two free hold jobs).
+            Groups are tried in `prefer_partitions` order, then by name."""
             nonlocal changed
             members = sorted((t for t in tasks.values() if t.get("array_id") == first.get("array_id")
                               and t.get("gang_size") and t["state"] == "pending"),
@@ -2823,51 +2868,85 @@ def _cycle(probe_cache, final):
             if len(members) < int(first["gang_size"]):
                 wait_all("waiting_for_gang")  # a member is gone: abort_broken_gangs
                 return                        # ends the rest next pass
-            # Not even worth a probe if the pool has fewer NODES than members: every
+            # Not even worth a probe if no group has room for every member: every
             # free hold job used to be probed every cycle for as long as the gang waited.
-            # With --same-node the members only need cards of their own: that is the
-            # way to use several 1-GPU hold jobs of ONE node together — SLURM shows a
-            # job only its own cards, so no single process can see two of them, but
-            # two processes, one in each hold job, can work as one training.
+            # --same-node is the way to use several 1-GPU hold jobs of ONE node
+            # together: SLURM shows a job only its own cards, so no single process can
+            # see two of them, but two processes, one in each hold job, can work as
+            # one training (NCCL through host memory, never NVLink — see the wrapper).
             same_ok = bool(first.get("gang_same_node"))
             mine = [c for c in candidates if allowed_here(first, c[1])
+                    and not is_cpu_hold_job(c[1])      # a member always wants a GPU
                     and c[1].get("node") not in (first.get("exclude_nodes") or ())]
-            if same_ok:
-                room = sum(max(0, slot_count(c[1]) - len(used_slots.get(c[0], ()))) for c in mine)
-                enough = room >= sum(max(1, task_gpus(m)) for m in members)
-            else:
-                enough = len({c[1].get("node") for c in mine}) >= len(members)
-            if not enough:
+            need_cards = sum(max(1, task_gpus(m)) for m in members)
+            prefer = preferred_partitions()
+            groups = []                       # (partition, node or None)
+            for part in sorted({c[1].get("partition") for c in mine},
+                               key=lambda p_: (partition_rank(p_, prefer), str(p_))):
+                here = [c for c in mine if c[1].get("partition") == part]
+                if same_ok:
+                    room = {}
+                    for c in here:
+                        room[c[1].get("node")] = room.get(c[1].get("node"), 0) + max(
+                            0, slot_count(c[1]) - len(used_slots.get(c[0], ())))
+                    groups += [(part, n_) for n_, r_ in sorted(room.items(),
+                               key=lambda kv: (-kv[1], str(kv[0]))) if r_ >= need_cards]
+                elif len({c[1].get("node") for c in here}) >= len(members):
+                    groups.append((part, None))
+            if not groups:
                 wait_all("waiting_for_gang")
                 return
-            chosen, nodes, why = [], set(), None
-            for m in members:
-                asked = set(wanted)
-                choice, reason = find_slot(m, avoid_nodes=nodes)
-                if choice is None:
-                    why = why or reason
-                    if final:
-                        break
-                    # Pass 1: the hold job this member asked to have probed is on a
-                    # node the next members must stay off, exactly like a choice —
-                    # else N members ask for N hold jobs of the same node, pass 2 can
-                    # use one of them, and the gang never starts.
+            why = None
+            for part, only in groups:
+                chosen, nodes, probing, hopeless = [], set(), False, False
+                for m in members:
+                    asked = set(wanted)
+                    choice, reason = find_slot(m, avoid_nodes=nodes,
+                                               only_partition=part, only_node=only)
+                    if choice is None:
+                        why = why or reason
+                        if final:
+                            break
+                        # Pass 1: the hold job this member asked to have probed is on a
+                        # node the next members must stay off, exactly like a choice —
+                        # else N members ask for N hold jobs of the same node, pass 2
+                        # can use one of them, and the gang never starts.
+                        if set(wanted) - asked:
+                            probing = True
+                            if not same_ok:
+                                for jid in set(wanted) - asked:
+                                    nodes.add(jobs_db.get(jid, {}).get("node"))
+                        else:
+                            hopeless = True   # nothing here for this member, probe or not
+                        continue
+                    chosen.append((m, choice))
                     if not same_ok:
-                        for jid in set(wanted) - asked:
-                            nodes.add(jobs_db.get(jid, {}).get("node"))
-                    continue
-                chosen.append((m, choice))
-                if not same_ok:
-                    nodes.add(choice["node"])
-            if len(chosen) < len(members):
+                        nodes.add(choice["node"])
+                if len(chosen) == len(members):
+                    break
                 for _m, choice in reversed(chosen):
                     release(choice)
+                # Pass 1 asked for probes here and every member has a place or a probe
+                # coming: this group's turn is pass 2. A member that found NOTHING here
+                # (walltime, slow node, backoff, too few cards…) makes the group
+                # hopeless for now — the next one is tried, else a gang that fits
+                # elsewhere waited for good while the same hold job was probed.
+                if probing and not hopeless:
+                    break
+            else:
                 wait_all(why if why == "verifying_node" else "waiting_for_gang")
                 return
-            hosts = ",".join(c["node"] for _m, c in chosen)
+            if len(chosen) < len(members):
+                wait_all(why if why == "verifying_node" else "waiting_for_gang")
+                return
+            node_list = [c["node"] for _m, c in chosen]
+            hosts = ",".join(node_list)
             started = []
             for m, choice in chosen:
                 m["gang_hosts"] = hosts
+                # Members that share a node cannot reach each other's card (each hold
+                # job's cgroup shows only its own); the wrapper sets NCCL up for that.
+                m["gang_node_shared"] = node_list.count(choice["node"]) > 1
                 if commit(m, choice):
                     started.append(m)
                 else:
