@@ -702,6 +702,32 @@ hs.run_one_cycle()
 chk("canary came back healthy twice -> released (squeue: Invalid job id)", hrec("evcC")["state"] == "ok")
 mock("mock_canary_purged")
 
+# (2b) a canary asks for the account and the cards its partition requires (Slurm 25.11
+# on Newton refuses a job without --account, and highgpu with fewer than 4 cards)
+_pc = os.path.join(hs.HIVE_DIR, "pool_config.json")
+_pc_old = open(_pc).read() if os.path.exists(_pc) else None
+_env_acct = os.environ.pop("SBATCH_ACCOUNT", None)
+chk("canary without account / partition_min_gpus: one card, SLURM's default account",
+    hh.canary_slurm_args("gpu") == ["--gres=gpu:1"])
+open(_pc, "w").write(json.dumps({"account": "acct1", "partition_min_gpus": {"gpu": 4, "bad": "x"}}))
+chk("canary: account and the partition's minimum cards from pool_config.json",
+    hh.canary_slurm_args("gpu") == ["--account=acct1", "--gres=gpu:4"]
+    and hh.canary_slurm_args("preemptable") == ["--account=acct1", "--gres=gpu:1"]
+    and hh.canary_slurm_args("bad") == ["--account=acct1", "--gres=gpu:1"]
+    and hh.canary_slurm_args(None) == ["--account=acct1", "--gres=gpu:1"])
+quarantine_old("evcA"); mock("mock_sbatch.log"); mock("mock_canary_state", "RUNNING")
+hs.run_one_cycle()
+_sb = open(os.path.join(hs.HIVE_DIR, "mock_sbatch.log")).read()
+chk("...and the submitted canary carries them", "--account=acct1" in _sb and "--gres=gpu:4" in _sb
+    and "--gres=gpu:1" not in _sb)
+mock("mock_canary_state"); mock("mock_sbatch.log")
+if _pc_old is None:
+    os.remove(_pc)
+else:
+    open(_pc, "w").write(_pc_old)
+if _env_acct is not None:
+    os.environ["SBATCH_ACCOUNT"] = _env_acct
+
 # (3) canary on a node that is still broken -> quarantine re-armed, next one in 6 h
 quarantine_old("evcB"); mock("mock_sbatch.log")
 os.environ["HIVE_CUDA_PROBE_CMD"] = "echo 'CUDA_PROBE fail cuCtxCreate=999'"

@@ -145,7 +145,9 @@ left in the install dir and excludes `feedback/inbox/` from its `rsync --delete`
   health step then calls `hh.check_without_hold_job`: release if `scontrol` reports a
   `BootTime` after the quarantine, else a `hive_canary` batch job pinned to the node
   (two probes; one outstanding per node; every `CANARY_INTERVAL_SECS`; opt out with
-  `"health_canary": false` in `pool_config.json`). The pollers filter `hive_canary` out
+  `"health_canary": false` in `pool_config.json`). The canary asks for `"account"` and
+  the partition's `"partition_min_gpus"` (`canary_slurm_args`): SLURM refuses it
+  otherwise (Newton, Slurm 25.11), and a refused canary keeps a node out for good. The pollers filter `hive_canary` out
   by job name, or a canary would show up as a hold job. The offline suite mocks
   `scontrol`/`sbatch`/`scancel` — keep it that way, the real ones are on `PATH`.
 - **`--timeout` is enforced, `--est-runtime` is a hint.** Over `timeout_secs` of run time

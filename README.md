@@ -226,7 +226,9 @@ GPU for a reading and creates a CUDA context, each under a deadline:
 | ok | — | — |
 
 A node with no hold job on it comes back when SLURM reports it rebooted, or when a small
-`hive_canary` job on it probes healthy.
+`hive_canary` job on it probes healthy. The canary is submitted with `"account"` from
+pool_config.json and as many cards as `"partition_min_gpus"` says its partition needs
+(e.g. `{"highgpu": 4}`), for clusters that refuse a job without them.
 
 ### Pool autoscale
 

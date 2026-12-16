@@ -322,6 +322,32 @@ def canary_enabled():
         return True
 
 
+def canary_slurm_args(partition):
+    """What a canary must ask for beyond its probe: `--account` and the number of cards.
+    A cluster may refuse a job without an account, or with fewer cards than a partition
+    requires (Newton since Slurm 25.11: `--account` is required, highgpu takes no fewer
+    than 4 per node) — and a refused canary keeps a repaired node quarantined for good.
+    pool_config.json `"account"` (else $SBATCH_ACCOUNT, else none: SLURM's default) and
+    `"partition_min_gpus": {"highgpu": 4}` (else 1 card)."""
+    try:
+        with open(os.path.join(HIVE_DIR, "pool_config.json")) as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            cfg = {}
+    except (OSError, json.JSONDecodeError):
+        cfg = {}
+    args = []
+    account = cfg.get("account") or os.environ.get("SBATCH_ACCOUNT", "")
+    if isinstance(account, str) and account.strip():
+        args.append(f"--account={account.strip()}")
+    mins = cfg.get("partition_min_gpus")
+    gpus = mins.get(partition) if isinstance(mins, dict) and partition else None
+    if isinstance(gpus, bool) or not isinstance(gpus, int) or gpus < 1:
+        gpus = 1
+    args.append(f"--gres=gpu:{gpus}")
+    return args
+
+
 def _slurm(argv):
     """stdout of a bounded SLURM command, or None when it could not be run / failed."""
     try:
@@ -380,8 +406,9 @@ def submit_canary(node, partition=None):
               f"echo {CANARY_SEP}\n{probe}\n"
               'echo "HIVE_CANARY done"\n')
     argv = ["sbatch", "--parsable", f"--job-name={CANARY_NAME}", f"--nodelist={node}",
-            "--nodes=1", "--ntasks=1", "--cpus-per-task=1", "--mem=4G", "--gres=gpu:1",
+            "--nodes=1", "--ntasks=1", "--cpus-per-task=1", "--mem=4G",
             f"--time={CANARY_TIME}", f"--output={out_pat}", f"--error={out_pat}"]
+    argv += canary_slurm_args(partition)
     if partition:
         argv.append(f"--partition={partition}")
     try:
