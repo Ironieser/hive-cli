@@ -4062,5 +4062,80 @@ chk("a queue.json that does not exist is still a new, empty queue",
     hs.load_queue(None)["tasks"] == {})
 wq({})
 
+
+# ── hive_account: chenchen first, ai once chenchen's allocation is used up ──────
+hacct = SourceFileLoader("hive_account", os.path.join(LIB, "hive_account.py")).load_module()
+hacct.HIVE_DIR = hs.HIVE_DIR
+hacct.STATE_FILE = os.path.join(hs.HIVE_DIR, "account_state.json")
+hacct.POOL_LOG_DIR = os.path.join(hs.HIVE_DIR, "pool-logs")
+_pc = os.path.join(hs.HIVE_DIR, "pool_config.json")
+_pc_old = open(_pc).read() if os.path.exists(_pc) else None
+if os.path.exists(hacct.STATE_FILE):
+    os.remove(hacct.STATE_FILE)
+open(_pc, "w").write(json.dumps({}))
+chk("accounts: none configured -> no --account", hacct.configured() == [] and hacct.current() is None)
+open(_pc, "w").write(json.dumps({"account": "solo"}))
+chk('accounts: "account" alone is a list of one', hacct.current() == "solo")
+open(_pc, "w").write(json.dumps({"accounts": ["chenchen", "ai", "chenchen", ""]}))
+chk("accounts: in order, duplicates and blanks dropped; the first is used",
+    hacct.configured() == ["chenchen", "ai"] and hacct.current() == "chenchen")
+chk("accounts: only allocation-minute reasons mean used up",
+    all(hacct.SPENT_RE.match(r) for r in ("AssocGrpGRESMinutes", "AssocGrpCPUMinutesLimit",
+                                          "AssocGrpBillingMinutes"))
+    and not any(hacct.SPENT_RE.match(r) for r in ("AssocGrpCPURunMinutesLimit", "AssocGrpGRESRunMinutes",
+                                                  "Priority", "Resources", "AssocGrpGRES", "QOSGrpGRESMinutes")))
+_hold_out = os.path.join(hacct.POOL_LOG_DIR, "slurm-7001.out")
+_calls = []
+def _fake_slurm(argv, _sq="7001|chenchen|AssocGrpGRESMinutes\n7002|chenchen|AssocGrpGRESMinutes\n"
+                          "7003|chenchen|Priority\n7004|ai|AssocGrpGRESMinutes\n"):
+    _calls.append(argv)
+    if argv[0] == "squeue":
+        return _sq
+    if argv[:2] == ["scontrol", "show"]:
+        return f"JobId={argv[3]}\n   StdOut={_hold_out if argv[3] == '7001' else '/home/x/slurm-7002.out'}\n"
+    if argv[0] == "scancel":
+        return ""
+    return None
+_orig_slurm = hacct._slurm
+hacct._slurm = _fake_slurm
+_r = hacct.sync()
+chk("sync: chenchen (and ai) seen used up are marked, for this month",
+    _r["spent"] == ["ai", "chenchen"] and hacct.spent() == {"chenchen", "ai"})
+chk("sync: all used up -> the last account", hacct.current() == "ai")
+chk("sync: only the queued HOLD job on a used-up account other than the target is cancelled",
+    _r["cancelled"] == {"7001": "chenchen"} and ["scancel", "7001"] in _calls
+    and not any(c[0] == "scancel" and c[1] != "7001" for c in _calls))
+os.remove(hacct.STATE_FILE); _calls.clear()
+hacct._slurm = lambda argv: _fake_slurm(argv, "7001|chenchen|AssocGrpGRESMinutes\n")
+_r = hacct.sync()
+chk("sync: chenchen used up -> ai is used, chenchen's queued hold job cancelled",
+    hacct.current() == "ai" and _r["cancelled"] == {"7001": "chenchen"})
+chk("sync: used up is for this month only",
+    hacct.current(now=time.time() + 40 * 86400) == "chenchen")
+_calls.clear()
+hacct._slurm = lambda argv: _fake_slurm(argv, "7001|chenchen|Priority\n")
+os.remove(hacct.STATE_FILE)
+chk("sync: nothing used up -> nothing marked, nothing cancelled",
+    hacct.sync() == {"spent": [], "cancelled": {}} and hacct.current() == "chenchen"
+    and not any(c[0] == "scancel" for c in _calls))
+hacct._slurm = lambda argv: None
+chk("sync: SLURM cannot be asked -> None, nothing changes", hacct.sync() is None)
+hacct._slurm = _orig_slurm
+_acct_script = os.path.join(hs.HIVE_DIR, "acct_test.slurm")
+open(_acct_script, "w").write("#!/bin/bash\n#SBATCH --account=other\nsleep 1\n")
+_r = _sp.run([sys.executable, os.path.join(LIB, "hive-pool"), "add", _acct_script, "--dry-run"],
+             capture_output=True, text=True, env=dict(os.environ, HIVE_DIR=hs.HIVE_DIR))
+_sb = open(os.path.join(hs.HIVE_DIR, "mock_sbatch.log")).read() if os.path.exists(
+    os.path.join(hs.HIVE_DIR, "mock_sbatch.log")) else ""
+chk("hive pool add puts the current account on the sbatch line",
+    "--account=chenchen" in _sb.splitlines()[-1] if _sb else False)
+os.remove(_acct_script)
+if os.path.exists(hacct.STATE_FILE):
+    os.remove(hacct.STATE_FILE)
+if _pc_old is None:
+    os.remove(_pc)
+else:
+    open(_pc, "w").write(_pc_old)
+
 print(f"\nPYTHON SUITE: {P['pass']} passed, {P['fail']} failed")
 sys.exit(1 if P["fail"] else 0)

@@ -145,11 +145,17 @@ left in the install dir and excludes `feedback/inbox/` from its `rsync --delete`
   health step then calls `hh.check_without_hold_job`: release if `scontrol` reports a
   `BootTime` after the quarantine, else a `hive_canary` batch job pinned to the node
   (two probes; one outstanding per node; every `CANARY_INTERVAL_SECS`; opt out with
-  `"health_canary": false` in `pool_config.json`). The canary asks for `"account"` and
+  `"health_canary": false` in `pool_config.json`). The canary asks for the account of `hive_account.current()` and
   the partition's `"partition_min_gpus"` (`canary_slurm_args`): SLURM refuses it
   otherwise (Newton, Slurm 25.11), and a refused canary keeps a node out for good. The pollers filter `hive_canary` out
   by job name, or a canary would show up as a hold job. The offline suite mocks
   `scontrol`/`sbatch`/`scancel` — keep it that way, the real ones are on `PATH`.
+- **Accounts: the first of `"accounts"` not used up this month** (`hive_account`). A non-admin
+  cannot read an account's allocation, so "used up" is SLURM's pending reason
+  `AssocGrp*Minutes` (not `*RunMinutes`) on any queued job of the user; it lasts until the
+  month changes (usage resets monthly). `hive pool add` (so autoscale) and the canary use
+  it; the scheduler cancels a queued HOLD job waiting on a used-up account when another is
+  left — Newton refuses `scontrol update Account=`, but still allows `ExcNodeList=`.
 - **`--timeout` is enforced, `--est-runtime` is a hint.** Over `timeout_secs` of run time
   the scheduler SIGTERMs the step: `failed`, exit 124, `fail_reason: timeout`. It is the
   command's doing — never retried, never a strike against the node.

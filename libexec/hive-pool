@@ -21,6 +21,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import hive_health as hh   # quarantined nodes are kept out of new hold jobs
+import hive_account        # which account new hold jobs are charged to
 
 # ── Paths ────────────────────────────────────────────────────────────────────
 HIVE_DIR     = os.environ.get("HIVE_DIR", os.path.expanduser("~/.hive"))
@@ -189,10 +190,16 @@ def cmd_add(args):
     exclude, auto_added = build_exclude(script, args.exclude, config_excl,
                                         not args.no_auto_exclude)
 
+    # "accounts" of pool_config.json: the first not used up this month. On the command
+    # line it overrides the script's own #SBATCH --account.
+    account = hive_account.current()
+
     def build_cmd(extra=None):
         cmd = ["sbatch"]
         if extra:
             cmd += extra
+        if account:
+            cmd += [f"--account={account}"]
         if time_arg:
             cmd += ["--time", time_arg]
         if exclude and (args.exclude or auto_added or any(config_excl)):
@@ -225,6 +232,7 @@ def cmd_add(args):
             sys.exit(1)
 
     time_str = f"  time={time_arg}" if time_arg else ""
+    time_str += f"  account={account}" if account else ""
     print(f"Submitting {count}× hold job  [{preset_name}]  {desc}{time_str}")
     print(f"  {C_DIM}logs → {POOL_LOG_DIR}/slurm-<jobid>.out{C_RESET}")
     if auto_added:

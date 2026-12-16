@@ -209,7 +209,8 @@ CUDA context，两步各有时限：
 | 正常 | — | — |
 
 节点上没有 hold job 时，靠两种方式恢复：SLURM 报告该节点已重启，或者一个小的
-`hive_canary` 作业在上面探测通过。canary 会带上 pool_config.json 里的 `"account"`，
+`hive_canary` 作业在上面探测通过。pool_config.json 写 `"accounts": ["chenchen", "ai"]` 时，hold job 记到本月第一个还没被 SLURM 报告额度用完
+（排队原因为 `AssocGrp…Minutes`）的账户；卡在已用完账户上排队的 hold job 会被取消，由 autoscale 在下一个账户上补交。canary 也用这个账户，
 并按 `"partition_min_gpus"`（如 `{"highgpu": 4}`）申请该分区要求的最少卡数——有的集群不带这些会直接拒绝作业。
 
 被隔离节点上的 hold job 接不了任务，却仍在计费。在 `~/.hive/pool_config.json` 中写入

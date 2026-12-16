@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import hive_events as ev
 import hive_health as hh   # self-maintained bad-node (quarantine) list
 import hive_autoscale as hauto
+import hive_account as hacct   # chenchen → ai when an allocation is used up
 import hive_lock as hl     # queue.lock across nodes (flock alone is node-local here)
 
 # ── Paths ────────────────────────────────────────────────────────────────────
@@ -448,6 +449,41 @@ def autoscale_async(jobs_db, db_updated, unusable):
 
     _auto_thread = threading.Thread(target=run, name="autoscale", daemon=True)
     _auto_thread.start()
+
+
+ACCOUNT_SYNC_SECS = 300
+_acct_last = 0.0
+_acct_thread = None
+
+
+def sync_accounts_async():
+    """hive_account.sync() every ACCOUNT_SYNC_SECS in the background: an account whose
+    allocation is used up is marked so, and queued hold jobs waiting on it are cancelled
+    for autoscale to replace on the next account."""
+    global _acct_last, _acct_thread
+    now = time.time()
+    if now - _acct_last < ACCOUNT_SYNC_SECS or (_acct_thread and _acct_thread.is_alive()) \
+            or not hacct.configured():
+        return
+    _acct_last = now
+
+    def run():
+        try:
+            r = hacct.sync()
+        except Exception as e:
+            logging.warning("Account check failed: %s", e)
+            return
+        if not r:
+            return
+        for a in r["spent"]:
+            logging.warning("Account %s: allocation used up this month — new hold jobs go to %s",
+                            a, hacct.current())
+        for jid, a in r["cancelled"].items():
+            logging.warning("Queued hold job %s waited on used-up account %s: cancelled "
+                            "(autoscale replaces it on %s)", jid, a, hacct.current())
+
+    _acct_thread = threading.Thread(target=run, name="sync-accounts", daemon=True)
+    _acct_thread.start()
 
 
 _excl_synced = None        # quarantined set last pushed onto the queued hold jobs
@@ -3058,6 +3094,7 @@ def _cycle(probe_cache, final):
         # What queued hold jobs exclude is the no-apply list: the quarantined nodes
         # and those released through their good card while their ban still runs.
         sync_excludes_async(hh.no_apply_nodes(health))    # also when it shrank
+        sync_accounts_async()
 
         # ── (3) Starvation watchdog ──────────────────────────────────────────
         # Only tasks that wanted a node count: one held by a dependency or a

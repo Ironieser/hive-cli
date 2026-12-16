@@ -327,8 +327,9 @@ def canary_slurm_args(partition):
     A cluster may refuse a job without an account, or with fewer cards than a partition
     requires (Newton since Slurm 25.11: `--account` is required, highgpu takes no fewer
     than 4 per node) — and a refused canary keeps a repaired node quarantined for good.
-    pool_config.json `"account"` (else $SBATCH_ACCOUNT, else none: SLURM's default) and
-    `"partition_min_gpus": {"highgpu": 4}` (else 1 card)."""
+    The account is hive_account.current() (`"accounts"` of pool_config.json, the first
+    not used up this month; else $SBATCH_ACCOUNT, else none: SLURM's default); the cards
+    `"partition_min_gpus": {"highgpu": 4}` (else 1)."""
     try:
         with open(os.path.join(HIVE_DIR, "pool_config.json")) as f:
             cfg = json.load(f)
@@ -337,7 +338,9 @@ def canary_slurm_args(partition):
     except (OSError, json.JSONDecodeError):
         cfg = {}
     args = []
-    account = cfg.get("account") or os.environ.get("SBATCH_ACCOUNT", "")
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import hive_account
+    account = hive_account.current() or os.environ.get("SBATCH_ACCOUNT", "")
     if isinstance(account, str) and account.strip():
         args.append(f"--account={account.strip()}")
     mins = cfg.get("partition_min_gpus")

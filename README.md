@@ -226,8 +226,11 @@ GPU for a reading and creates a CUDA context, each under a deadline:
 | ok | — | — |
 
 A node with no hold job on it comes back when SLURM reports it rebooted, or when a small
-`hive_canary` job on it probes healthy. The canary is submitted with `"account"` from
-pool_config.json and as many cards as `"partition_min_gpus"` says its partition needs
+`hive_canary` job on it probes healthy. With `"accounts": ["chenchen", "ai"]` in pool_config.json hold
+jobs are charged to the first account whose allocation SLURM has not reported used up
+this month (a queued job waiting with `AssocGrp…Minutes`); queued hold jobs stuck on a
+used-up account are cancelled and autoscale replaces them on the next one. The canary is
+submitted with that account and as many cards as `"partition_min_gpus"` says its partition needs
 (e.g. `{"highgpu": 4}`), for clusters that refuse a job without them.
 
 ### Pool autoscale
