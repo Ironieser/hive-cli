@@ -4145,7 +4145,8 @@ def _mk(name, body):
     with open(os.path.join(_hb, name), "w") as f:
         f.write("#!/bin/bash\n" + body)
     os.chmod(os.path.join(_hb, name), 0o755)
-_mk("scontrol", 'echo "ClusterName             = $(cat "$HIVE_DIR/mock_cluster")"\n')
+_mk("scontrol", 'echo "ClusterName             = $(cat "$HIVE_DIR/mock_cluster")"\n'
+               'for i in $(seq 1 20000); do echo "Filler$i = x"; done\n')
 _mk("ssh", 'printf "%s\\n" "$@" >> "$HIVE_DIR/ssh.log"; [[ "${@: -1}" == true ]] && '
            '{ [[ "$*" == *" downhost true" ]] && exit 255; exit 0; }; echo FORWARDED; exit 7\n')
 _henv = dict(os.environ, HIVE_DIR=_hd, PATH=_hb + os.pathsep + os.environ["PATH"], HIVE_OWNER="me x")

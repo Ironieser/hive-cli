@@ -29,7 +29,7 @@ write_node_heartbeat() { date -Iseconds > "$NODE_HB" 2>/dev/null || true; }
 # there lists that cluster's jobs and writes an empty pool over the real one.
 if [[ -r "${HIVE_DIR}/home_cluster" ]]; then
     read -r _home_cluster _ < "${HIVE_DIR}/home_cluster" || true
-    _here="$(env -u SLURM_CONF scontrol show config 2>/dev/null | awk '$1 == "ClusterName" {print $3; exit}')"
+    _here="$(env -u SLURM_CONF scontrol show config 2>/dev/null | awk '$1 == "ClusterName" && !n++ {print $3}' || true)"
     if [[ -n "$_home_cluster" && "$_here" != "$_home_cluster" ]]; then
         echo "hive-daemon: this is cluster '${_here:-unknown}', hive runs on '$_home_cluster' — not starting" >&2
         exit 3

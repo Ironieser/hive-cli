@@ -44,7 +44,7 @@ if [[ -n "$_home_cluster" ]]; then
     _here_file="${HIVE_DIR}/cluster-of/$(hostname -s)"
     _here="$(cat "$_here_file" 2>/dev/null || true)"
     if [[ -z "$_here" ]]; then
-        _here="$(env -u SLURM_CONF scontrol show config 2>/dev/null | awk '$1 == "ClusterName" {print $3; exit}')"
+        _here="$(env -u SLURM_CONF scontrol show config 2>/dev/null | awk '$1 == "ClusterName" && !n++ {print $3}' || true)"
         if [[ -n "$_here" ]]; then
             mkdir -p "${HIVE_DIR}/cluster-of" && echo "$_here" > "$_here_file" || true
         fi
