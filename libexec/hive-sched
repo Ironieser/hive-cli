@@ -3195,6 +3195,27 @@ def another_scheduler():
     return (pid, host) if fresh else None
 
 
+def foreign_cluster():
+    """(this cluster, hive's cluster) when $HIVE_DIR/home_cluster names a cluster and
+    SLURM here says another — or cannot say; else None."""
+    try:
+        with open(os.path.join(HIVE_DIR, "home_cluster")) as f:
+            home = (f.read().split() or [""])[0]
+    except OSError:
+        return None
+    if not home:
+        return None
+    env = {k: v for k, v in os.environ.items() if k != "SLURM_CONF"}
+    try:
+        out = subprocess.run(["scontrol", "show", "config"], capture_output=True, text=True,
+                             timeout=30, env=env).stdout
+    except (subprocess.TimeoutExpired, OSError):
+        out = ""
+    m = re.search(r"^ClusterName\s*=\s*(\S+)", out, flags=re.M)
+    here = m.group(1) if m else "unknown"
+    return None if here == home else (here, home)
+
+
 def scheduler_loop():
     logging.info("hive-sched started (PID %d, host %s)", os.getpid(), socket.gethostname())
     threading.Thread(target=heartbeat_forever, name="heartbeat", daemon=True).start()
@@ -3284,6 +3305,14 @@ if __name__ == "__main__":
         format='%(asctime)s %(levelname)s %(message)s',
         datefmt='%Y-%m-%dT%H:%M:%S',
     )
+
+    # Never on another cluster than hive's own ($HIVE_DIR/home_cluster, see `hive`): a
+    # scheduler there asks the wrong SLURM, and its heartbeat keeps the right one down.
+    wrong = foreign_cluster()
+    if wrong:
+        logging.error("hive-sched (PID %d on %s) not starting: this is cluster '%s', hive "
+                      "runs on '%s'", os.getpid(), socket.gethostname(), wrong[0], wrong[1])
+        sys.exit(3)
 
     # One scheduler per cluster. `hive queue daemon start` checks before spawning, but
     # this is the last line of defence against whatever else starts us. The starter

@@ -233,6 +233,19 @@ used-up account are cancelled and autoscale replaces them on the next one. The c
 submitted with that account and as many cards as `"partition_min_gpus"` says its partition needs
 (e.g. `{"highgpu": 4}`), for clusters that refuse a job without them.
 
+### Two clusters, one home directory
+
+If `~/.hive` is on a filesystem that another SLURM cluster mounts too, write hive's own
+cluster and its login hosts into `~/.hive/home_cluster`:
+
+```
+newton evuser1 evuser2
+```
+
+On the other cluster `hive …` is then run over ssh on the first of those hosts that
+answers — same directory, same `HIVE_*` variables — and the scheduler and the node poller
+never start there.
+
 ### Pool autoscale
 
 ```json

@@ -150,6 +150,14 @@ left in the install dir and excludes `feedback/inbox/` from its `rsync --delete`
   otherwise (Newton, Slurm 25.11), and a refused canary keeps a node out for good. The pollers filter `hive_canary` out
   by job name, or a canary would show up as a hold job. The offline suite mocks
   `scontrol`/`sbatch`/`scancel` — keep it that way, the real ones are on `PATH`.
+- **hive has a home cluster when `~/.hive` is shared between clusters.** `$HIVE_DIR/home_cluster`
+  (`<ClusterName> [login host ...]`, e.g. `newton evuser1 evuser2`): on any other cluster the
+  `hive` dispatcher runs the whole command on the first host that answers (ssh; same cwd,
+  `HIVE_*` variables, each argument `%q`-quoted; the host is asked `true` first so a command is
+  never sent twice), and `hive-sched` / `hive-daemon` refuse to start (`foreign_cluster`). A
+  scheduler on Stokes would ask Stokes' SLURM and its heartbeat would keep Newton's from
+  starting. The cluster of a host is cached in `cluster-of/<host>`. `HIVE_NO_FORWARD=1` skips
+  the forwarding only.
 - **Accounts: the first of `"accounts"` not used up this month** (`hive_account`). A non-admin
   cannot read an account's allocation, so "used up" is SLURM's pending reason
   `AssocGrp*Minutes` (not `*RunMinutes`) on any queued job of the user; it lasts until the

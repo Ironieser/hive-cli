@@ -4137,5 +4137,54 @@ if _pc_old is None:
 else:
     open(_pc, "w").write(_pc_old)
 
+
+# ── home cluster: on another cluster hive is forwarded, its daemons do not start ──
+import tempfile as _tf, shutil as _sh
+_hd = _tf.mkdtemp(prefix="hive-home-"); _hb = os.path.join(_hd, "bin"); os.makedirs(_hb)
+def _mk(name, body):
+    with open(os.path.join(_hb, name), "w") as f:
+        f.write("#!/bin/bash\n" + body)
+    os.chmod(os.path.join(_hb, name), 0o755)
+_mk("scontrol", 'echo "ClusterName             = $(cat "$HIVE_DIR/mock_cluster")"\n')
+_mk("ssh", 'printf "%s\\n" "$@" >> "$HIVE_DIR/ssh.log"; [[ "${@: -1}" == true ]] && '
+           '{ [[ "$*" == *" downhost true" ]] && exit 255; exit 0; }; echo FORWARDED; exit 7\n')
+_henv = dict(os.environ, HIVE_DIR=_hd, PATH=_hb + os.pathsep + os.environ["PATH"], HIVE_OWNER="me x")
+_henv.pop("HIVE_NO_FORWARD", None)
+_HIVE = os.path.join(os.path.dirname(LIB), "hive")
+def _hive(*a, cwd=None):
+    return _sp.run(["bash", _HIVE, *a], capture_output=True, text=True, env=_henv, cwd=cwd)
+open(os.path.join(_hd, "mock_cluster"), "w").write("newton")
+_r = _hive("help")
+chk("home cluster: no home_cluster file -> runs here", "FORWARDED" not in _r.stdout and _r.returncode == 0)
+open(os.path.join(_hd, "home_cluster"), "w").write("newton downhost evuser1\n")
+_r = _hive("help")
+chk("home cluster: on the home cluster -> runs here, ssh never called",
+    "FORWARDED" not in _r.stdout and not os.path.exists(os.path.join(_hd, "ssh.log")))
+open(os.path.join(_hd, "mock_cluster"), "w").write("stokes"); _sh.rmtree(os.path.join(_hd, "cluster-of"))
+_r = _hive("submit", "--name", "a b", "python x.py --s 'q r'; echo $HOME", cwd=_hd)
+_log = open(os.path.join(_hd, "ssh.log")).read()
+_cmd = _log.strip().splitlines()[-1]
+chk("home cluster: elsewhere -> forwarded to the first host that answers, exit code kept",
+    "FORWARDED" in _r.stdout and _r.returncode == 7 and "\nevuser1\n" in _log
+    and _log.count("FORWARDED") == 0 and _log.split("\ntrue\n")[0].count("downhost") == 1)
+_back = _sp.run(["bash", "-c", "set -- " + _cmd.split(" exec env ", 1)[1] + '; printf "%s\\n" "$@"'],
+                capture_output=True, text=True).stdout.splitlines()
+chk("home cluster: same directory, HIVE_* variables, and every argument arrives as it was typed",
+    _cmd.startswith("cd " + _hd + " ") and "HIVE_OWNER=me x" in _back and f"HIVE_DIR={_hd}" in _back
+    and _back[-4:] == ["submit", "--name", "a b", "python x.py --s 'q r'; echo $HOME"]
+    and os.path.realpath(_HIVE) in _back)
+open(os.path.join(_hd, "home_cluster"), "w").write("newton\n")
+_r = _hive("list")
+chk("home cluster: elsewhere and no host named -> refuses, says where hive runs",
+    _r.returncode == 3 and "newton" in _r.stderr)
+_r = _sp.run([sys.executable, os.path.join(LIB, "hive-sched")], capture_output=True, text=True, env=_henv)
+chk("home cluster: hive-sched does not start on another cluster, and writes no pid",
+    _r.returncode == 3 and not os.path.exists(os.path.join(_hd, "sched.pid"))
+    and "not starting" in open(os.path.join(_hd, "sched.log")).read())
+_r = _sp.run(["bash", os.path.join(LIB, "hive-daemon")], capture_output=True, text=True, env=_henv)
+chk("home cluster: the node poller does not start on another cluster",
+    _r.returncode == 3 and not os.path.exists(os.path.join(_hd, "node_monitor.pid")))
+_sh.rmtree(_hd, ignore_errors=True)
+
 print(f"\nPYTHON SUITE: {P['pass']} passed, {P['fail']} failed")
 sys.exit(1 if P["fail"] else 0)
