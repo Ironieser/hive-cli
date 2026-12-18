@@ -21,6 +21,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import hive_health as hh   # quarantined nodes are kept out of new hold jobs
+import hive_account        # which account new hold jobs are charged to
 
 # ── Paths ────────────────────────────────────────────────────────────────────
 HIVE_DIR     = os.environ.get("HIVE_DIR", os.path.expanduser("~/.hive"))
@@ -132,7 +133,7 @@ def build_exclude(script, cli, config_lists, auto):
         except ValueError as e:
             print(f"{C_RED}error:{C_RESET} {e}", file=sys.stderr)
             sys.exit(2)
-    added = sorted(n for n in hh.quarantined_nodes() - known
+    added = sorted(n for n in hh.no_apply_nodes() - known
                    if hh.valid_node_name(n)) if auto else []
     parts += added
     return (",".join(parts) or None), added
@@ -189,16 +190,34 @@ def cmd_add(args):
     exclude, auto_added = build_exclude(script, args.exclude, config_excl,
                                         not args.no_auto_exclude)
 
+    # "accounts" of pool_config.json: the first not used up this month. On the command
+    # line it overrides the script's own #SBATCH --account.
+    account = hive_account.current()
+
     def build_cmd(extra=None):
         cmd = ["sbatch"]
         if extra:
             cmd += extra
+        if account:
+            cmd += [f"--account={account}"]
         if time_arg:
             cmd += ["--time", time_arg]
         if exclude and (args.exclude or auto_added or any(config_excl)):
             cmd += [f"--exclude={exclude}"]
         cmd += ["--output", out_pat, "--error", err_pat, script]
         return cmd
+
+    # --dry-run: what SLURM says about such a hold job ("to start at …"), nothing more.
+    # Autoscale chooses between presets with it, so it must be the real command line.
+    if getattr(args, "dry_run", False):
+        try:
+            test = subprocess.run(build_cmd(["--test-only"]), capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            print("sbatch --test-only did not answer within 60s", file=sys.stderr)
+            sys.exit(1)
+        print((test.stderr.strip() + "\n" + test.stdout.strip()).strip()
+              or "sbatch --test-only said nothing")
+        sys.exit(test.returncode)
 
     # Validate the script with a dry-run before looping `--count` times, so a bad
     # preset fails once with a clear message instead of N times (feedback OPT-I).
@@ -213,10 +232,11 @@ def cmd_add(args):
             sys.exit(1)
 
     time_str = f"  time={time_arg}" if time_arg else ""
+    time_str += f"  account={account}" if account else ""
     print(f"Submitting {count}× hold job  [{preset_name}]  {desc}{time_str}")
     print(f"  {C_DIM}logs → {POOL_LOG_DIR}/slurm-<jobid>.out{C_RESET}")
     if auto_added:
-        print(f"  {C_DIM}excluding quarantined node(s): {', '.join(auto_added)}  "
+        print(f"  {C_DIM}excluding node(s) with a fault on record: {', '.join(auto_added)}  "
               f"(hive health; --no-auto-exclude to skip){C_RESET}")
     requested = [str(x) for x in config_excl + [args.exclude] if x]
     if requested:
@@ -232,8 +252,8 @@ def cmd_add(args):
             if m and auto_added:
                 try:
                     hh.track_excludes(m.group(1), auto_added)
-                except OSError:
-                    pass
+                except (OSError, RuntimeError) as e:     # RuntimeError: CorruptFile
+                    print(f"  could not record hive's exclusions: {e}", file=sys.stderr)
         else:
             print(f"  {C_RED}✗{C_RESET} {result.stderr.strip()}", file=sys.stderr)
 
@@ -337,7 +357,9 @@ def cmd_autoscale(args):
         print('    "autoscale": {"enabled": true, "preset": "highgpu", "min_nodes": 6, "max_nodes": 8,')
         print('                  "time": "7-00:00:00", "renew_before": "12h", "until": "2026-12-31"}')
         return
-    print(f"autoscale: {C_GREEN}on{C_RESET}  preset {cfg['preset']}, keep {cfg['min_nodes']} usable, "
+    print(f"autoscale: {C_GREEN}on{C_RESET}  preset {cfg['preset']}"
+          + (f" (else {', '.join(cfg['fallback_presets'])})" if cfg.get("fallback_presets") else "")
+          + f", keep {cfg['min_nodes']} usable, "
           f"at most {cfg['max_nodes']} hold jobs, each {cfg['time'] or 'as long as the script says'}, "
           f"replaced {cfg['renew_before'] / 3600:g}h before it expires, until {cfg['until']}"
           + (f", only while a task was submitted in the last {cfg['active_within'] / 3600:g}h"
@@ -349,22 +371,32 @@ def cmd_autoscale(args):
         print(f"  {C_RED}{hauto.STATE_FILE} cannot be read — the scheduler submits nothing until "
               f"it is repaired or removed{C_RESET}")
         return
+    import time as _t0
+    _now = _t0.time()
     jobs = hauto.observe()
-    n, why = hauto.plan(cfg, jobs, unusable, state.get("submitted") or [])
+    idle = False
     if cfg.get("active_within"):
-        import time as _t2
         seen = hauto.last_submit()
-        idle = seen is None or _t2.time() - seen > cfg["active_within"]
+        idle = seen is None or _now - seen > cfg["active_within"]
         print("  last task submitted: "
-              + ("never" if seen is None else f"{(_t2.time() - seen) / 3600:.1f}h ago")
+              + ("never" if seen is None else f"{(_now - seen) / 3600:.1f}h ago")
               + (f"  → {C_YELLOW}idle, nothing is submitted{C_RESET}" if idle else ""))
-        if idle:
-            n, why = 0, "hive has not been used lately"
+    if idle:                       # as the scheduler: SLURM is not asked about presets either
+        n, why, preset = 0, "hive has not been used lately", cfg["preset"]
+    else:
+        n, why, preset, _wall = hauto.plan_choice(cfg, jobs, unusable, state.get("submitted") or [], _now)
     if jobs is not None:
         run_ = [j for j in jobs if j["state"] == "RUNNING"]
+        pend = [j for j in jobs if j["state"] == "PENDING"]
+        soon = sum(1 for j in pend if hauto.on_its_way(j, cfg, _now))
+        late = sum(1 for j in run_ if j["node"] not in unusable and j["left"] is not None
+                   and 0 <= j["left"] <= cfg["renew_before"])
         print(f"  hold jobs now: {len(run_)} running "
-              f"({sum(1 for j in run_ if j['node'] in unusable)} on a quarantined or slow node), "
-              f"{sum(1 for j in jobs if j['state'] == 'PENDING')} queued")
+              f"({sum(1 for j in run_ if j['node'] in unusable)} on a quarantined or slow node, "
+              f"{late} about to expire), {len(pend)} queued"
+              + (f" ({soon} of them new or due to start in time)" if pend else ""))
+    if n > 0 and cfg.get("fallback_presets"):
+        why += f"; with preset {preset}"
     print(f"  at its next decision the scheduler would submit {n} — {why}")
     import time as _t
     due = hauto.EVERY_SECS - (_t.time() - float(state.get("last_run") or 0))
@@ -434,6 +466,9 @@ def build_parser():
                     help="Preset name, or path to a .slurm script (default: from config)")
     pa.add_argument("--count", "-n", type=int, default=1, metavar="N",
                     help="Number of hold jobs to submit (default: 1)")
+    pa.add_argument("--dry-run", action="store_true",
+                    help="Submit nothing: ask SLURM when such a hold job would start "
+                         "(sbatch --test-only, with the same time and exclusions)")
     pa.add_argument("--time", "-t", default=None, metavar="TIME",
                     help="Override --time in the sbatch script, e.g. 1-00:00:00, 12:00:00, 3d")
     pa.add_argument("--exclude", "-x", default=None, metavar="NODES",

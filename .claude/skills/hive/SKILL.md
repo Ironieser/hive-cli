@@ -54,7 +54,7 @@ a banner in the log. A task whose *own command* crashes is `failed` and is not r
 | `--array 0-9%4` | sweep: one task per index (`$HIVE_ARRAY_INDEX`, single-quote the command), at most 4 at once. `hive wait --array ID`, `hive cancel --array ID` |
 | `--max-running N` | cap for the whole owner: at most N of its tasks run at once (`export HIVE_MAX_RUNNING=N`) |
 | `--allow-slow` | accept a SLOW node (CUDA init takes minutes there, then normal speed). Automatic for `--est-runtime` ≥ 1h; `--no-slow` to refuse. Give long training / serving jobs an estimate so they use these nodes and leave the fast ones for short runs |
-| `--nodes N` | multi-node task: N members start together, one node each, with `$HIVE_GANG_RANK/SIZE/HOSTS`; one fails → all stop. `--same-node`: members may share a node (several 1-GPU hold jobs on it) |
+| `--nodes N` | multi-node task: N members start together, one node each, with `$HIVE_GANG_RANK/SIZE/HOSTS`; one fails → all stop; one partition. `--same-node`: all on ONE node (several 1-GPU hold jobs; host memory, not NVLink) |
 | `--preemptible` / `--preempt` | a long low-priority task agrees to be stopped and requeued / an urgent one (give it `--priority` > 0) may stop such a task |
 | `--begin 2h\|08:00` | not before that time |
 | `--cpus N` `--mem MB` | CPUs (default 1; bound to cores of its own) and memory the task takes from its hold job; it waits (`waiting_for_cpu`) while they are taken |

@@ -36,6 +36,7 @@ read. Keyed by node name because hold jobs come and go while the fault is the no
 """
 
 import ctypes  # noqa: F401  (documents that the probe below needs only the stdlib)
+import copy
 import json
 import os
 import re
@@ -321,6 +322,35 @@ def canary_enabled():
         return True
 
 
+def canary_slurm_args(partition):
+    """What a canary must ask for beyond its probe: `--account` and the number of cards.
+    A cluster may refuse a job without an account, or with fewer cards than a partition
+    requires (Newton since Slurm 25.11: `--account` is required, highgpu takes no fewer
+    than 4 per node) — and a refused canary keeps a repaired node quarantined for good.
+    The account is hive_account.current() (`"accounts"` of pool_config.json, the first
+    not used up this month; else $SBATCH_ACCOUNT, else none: SLURM's default); the cards
+    `"partition_min_gpus": {"highgpu": 4}` (else 1)."""
+    try:
+        with open(os.path.join(HIVE_DIR, "pool_config.json")) as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            cfg = {}
+    except (OSError, json.JSONDecodeError):
+        cfg = {}
+    args = []
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import hive_account
+    account = hive_account.current() or os.environ.get("SBATCH_ACCOUNT", "")
+    if isinstance(account, str) and account.strip():
+        args.append(f"--account={account.strip()}")
+    mins = cfg.get("partition_min_gpus")
+    gpus = mins.get(partition) if isinstance(mins, dict) and partition else None
+    if isinstance(gpus, bool) or not isinstance(gpus, int) or gpus < 1:
+        gpus = 1
+    args.append(f"--gres=gpu:{gpus}")
+    return args
+
+
 def _slurm(argv):
     """stdout of a bounded SLURM command, or None when it could not be run / failed."""
     try:
@@ -379,8 +409,9 @@ def submit_canary(node, partition=None):
               f"echo {CANARY_SEP}\n{probe}\n"
               'echo "HIVE_CANARY done"\n')
     argv = ["sbatch", "--parsable", f"--job-name={CANARY_NAME}", f"--nodelist={node}",
-            "--nodes=1", "--ntasks=1", "--cpus-per-task=1", "--mem=4G", "--gres=gpu:1",
+            "--nodes=1", "--ntasks=1", "--cpus-per-task=1", "--mem=4G",
             f"--time={CANARY_TIME}", f"--output={out_pat}", f"--error={out_pat}"]
+    argv += canary_slurm_args(partition)
     if partition:
         argv.append(f"--partition={partition}")
     try:
@@ -499,20 +530,11 @@ def valid_node_name(name):
     return bool(NODE_NAME_RE.match(str(name or "")))
 
 
-class ExcludesLock:
+def ExcludesLock():
     """Serialises read-modify-write of pool_excludes.json between `hive pool add` and
-    the scheduler's sync thread."""
-    def __enter__(self):
-        import fcntl
-        os.makedirs(HIVE_DIR, exist_ok=True)
-        self._fd = open(EXCL_FILE + ".lock", "w")
-        fcntl.flock(self._fd, fcntl.LOCK_EX)
-        return self
-
-    def __exit__(self, *_):
-        import fcntl
-        fcntl.flock(self._fd, fcntl.LOCK_UN)
-        self._fd.close()
+    the scheduler's sync thread — on different nodes, too (hive_lock.py)."""
+    import hive_lock
+    return hive_lock.SharedLock(EXCL_FILE + ".lock")
 
 
 EXCL_KEEP_SECS = 900     # an entry this young is kept even if its job is not (yet)
@@ -550,10 +572,9 @@ def load_hive_excludes():
 
 
 def save_hive_excludes(data):
-    tmp = EXCL_FILE + f".{os.getpid()}.tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f)
-    os.replace(tmp, EXCL_FILE)
+    import hive_lock      # never over a file that did not parse (it was read as {})
+    hive_lock.refuse_if_corrupt(EXCL_FILE)
+    hive_lock.write_json(EXCL_FILE, data)
 
 
 def sync_pending_excludes(nodes):
@@ -603,7 +624,7 @@ def sync_pending_excludes(nodes):
                 if jid not in jobs and time.time() - fresh.get(jid, {}).get("t", 0) > EXCL_KEEP_SECS:
                     fresh.pop(jid, None)             # started or gone
             save_hive_excludes(fresh)
-    except OSError:
+    except (OSError, RuntimeError):     # RuntimeError: hive_lock.CorruptFile
         pass
     return done
 
@@ -635,6 +656,7 @@ RELEASE_FRESH_SECS  = 900     # the latest failed check must be this recent
 CARD_IN_USE_DETAIL  = "card_in_use"   # detail of a check that failed on a card somebody uses
 RELEASE_MAX_PER_DAY = 4
 RELEASED_KEEP       = 50      # entries of "released_jobs" kept in node_health.json
+BAN_KEYS            = ("no_apply_until", "apply_bans", "ban_t", "ban_witness")
 
 
 def release_enabled():
@@ -702,8 +724,13 @@ def release_due(data, node, jid, now=None):
         n, first, last = int(f["n"]), float(f["first"]), float(f["last"])
         # Nothing from before this quarantine counts, and the last failed check has to
         # be the latest news about the card, not something an hour old.
-        return n >= RELEASE_FAILS and now - first >= RELEASE_MIN_SECS \
-            and first >= float(rec.get("since") or 0) and 0 <= now - last <= RELEASE_FRESH_SECS
+        if not (first >= float(rec.get("since") or 0) and 0 <= now - last <= RELEASE_FRESH_SECS):
+            return False
+        if is_probation_job(rec, jid, now):
+            # A hold job that came to a node with a record: two failed checks of its
+            # own are enough, it does not get the hour.
+            return n >= PROBATION_FAILS and last - first >= PROBATION_MIN_SECS
+        return n >= RELEASE_FAILS and now - first >= RELEASE_MIN_SECS
     except (TypeError, KeyError, ValueError, OverflowError):
         return False
 
@@ -725,35 +752,58 @@ def released_jobs(data, within=None, now=None):
     return out
 
 
-def releases_today(data, now=None):
-    """Entries of "released_jobs" that count towards RELEASE_MAX_PER_DAY: every one
-    that is not provably older than 24 h. An entry that cannot be read counts."""
+def releases_today(data, now=None, probation=False):
+    """Entries of "released_jobs" that count towards RELEASE_MAX_PER_DAY — or, with
+    `probation`, towards PROBATION_MAX_PER_DAY (hold jobs cancelled on a node with a
+    record, entries marked "probation"): every one that is not provably older than
+    24 h. An entry that cannot be read counts towards both."""
     now = now if now is not None else time.time()
     listed = data.get("released_jobs")
     if listed is None:
         return 0
-    if not isinstance(listed, list):
-        return RELEASE_MAX_PER_DAY              # a list that cannot be read: the limit is reached
+    if not isinstance(listed, list):       # a list that cannot be read: the limit is reached
+        return PROBATION_MAX_PER_DAY if probation else RELEASE_MAX_PER_DAY
     n = 0
     for e in listed:
         try:
             old = now - float(e["t"]) >= 86400
-        except (TypeError, KeyError, ValueError):
-            old = False
-        n += 0 if old else 1
+            mine = bool(e.get("probation")) == bool(probation)
+        except (TypeError, KeyError, ValueError, AttributeError):
+            old, mine = False, True
+        n += 1 if (mine and not old) else 0
     return n
 
 
-def release_hold_job(data, node, jid, now=None):
+def release_limit(data, node, jid, now=None):
+    """Why hold job `jid` may not be cancelled today ("" = it may): each kind of
+    cancellation has its own daily limit."""
+    rec = (data.get("nodes") or {}).get(node) or {}
+    if is_probation_job(rec, jid, now):
+        if releases_today(data, now, probation=True) >= PROBATION_MAX_PER_DAY:
+            return (f"{PROBATION_MAX_PER_DAY} hold jobs released from nodes with a record "
+                    f"in the last 24 h (the limit)")
+        return ""
+    if releases_today(data, now) >= RELEASE_MAX_PER_DAY:
+        return f"{RELEASE_MAX_PER_DAY} hold jobs released in the last 24 h (the limit)"
+    return ""
+
+
+def release_hold_job(data, node, jid, now=None, others=()):
     """Cancel hold job `jid`, whose GPU on `node` is broken (the caller has checked
     release_due and that no task runs there). Returns (cancelled, why not). Saves
-    `data` — the caller holds queue.lock."""
+    `data` — the caller holds queue.lock. `others`: the node's other hold jobs, which
+    were there when it went bad and so cannot prove later that it is healthy again;
+    None = the caller does not know them (stale node DB): then nobody is on trial
+    there until the next cancellation. If the scheduler dies between the save and the
+    end of its pass after a scancel SLURM refused, the ban stays although the job does:
+    one ban too many, never one too few."""
     now = now if now is not None else time.time()
     jid = str(jid)
     if not jid.isdigit():
         return False, "not a job id"
-    if releases_today(data, now) >= RELEASE_MAX_PER_DAY:
-        return False, f"{RELEASE_MAX_PER_DAY} hold jobs released in the last 24 h (the limit)"
+    limit = release_limit(data, node, jid, now)
+    if limit:
+        return False, limit
     info = _slurm(["scontrol", "show", "job", jid])
     if not info:
         return False, "SLURM could not be asked about the job"
@@ -774,23 +824,43 @@ def release_hold_job(data, node, jid, now=None):
     kept = (data.get("released_jobs") if isinstance(data.get("released_jobs"), list) else [])
     # `failed` until SLURM has taken the scancel: if we die in between, the entry
     # counts towards the limit and nobody takes the job for gone.
-    data["released_jobs"] = (kept + [{"jid": jid, "node": node, "t": round(now, 1),
-                                      "reason": reason, "failed": True}])[-RELEASED_KEEP:]
+    # "banned": this cancellation is in the node's record (see adopt_legacy)
+    entry = {"jid": jid, "node": node, "t": round(now, 1), "reason": reason, "failed": True,
+             "banned": True}
+    if is_probation_job(rec, jid, now):
+        entry["probation"] = True
+    data["released_jobs"] = (kept + [entry])[-RELEASED_KEEP:]
+    # The card this job gives back is the one SLURM hands to the next hold job that
+    # asks: so, in the same save and BEFORE the scancel, nobody asks for a while —
+    # twice as long each time it has come to this.
+    before = {k: copy.deepcopy(rec[k]) for k in BAN_KEYS + ("hold_fails",) if k in rec}
+    rec.update({"apply_bans": apply_bans(rec, now) + 1, "ban_t": round(now, 1),
+                "ban_witness": witnesses(rec, [jid], others)})
+    note_fault(rec, now)
     if isinstance(rec.get("hold_fails"), dict):
         rec["hold_fails"].pop(jid, None)
         if not rec["hold_fails"]:
             rec.pop("hold_fails", None)
-    _hist(rec, "hold_job_released", job=jid, reason=reason)
+    def undo(evidence):
+        # the node is as it was: no cancellation, so no ban and no count of one
+        for k in BAN_KEYS + (("hold_fails",) if evidence else ()):
+            rec.pop(k, None)
+        rec.update({k: v for k, v in before.items() if evidence or k != "hold_fails"})
     try:
         save(data)                     # BEFORE the scancel: what cannot be recorded is not done
     except OSError as e:
-        data["released_jobs"].pop()
+        data["released_jobs"] = kept
+        undo(True)
         return False, f"node_health.json cannot be written ({e})"
     if _slurm(["scancel", jid]) is None and job_state(jid) not in ("", "CANCELLED", "COMPLETING"):
         # (A scancel that timed out may have been taken: then the job is gone, or going.)
         # Still counted towards the limit; the evidence starts over, so the next try
-        # is an hour away and not next cycle.
+        # is an hour away and not next cycle. No ban for a job that is still there.
+        undo(False)
+        entry.pop("banned", None)
         return False, "scancel failed (it counts towards today's limit all the same)"
+    _hist(rec, "hold_job_released", job=jid, reason=reason,
+          no_apply_until=rec.get("no_apply_until"), bans=rec.get("apply_bans"))
     data["released_jobs"][-1].pop("failed", None)        # saved by the caller
     return True, ""
 
@@ -884,11 +954,12 @@ def load():
 
 
 def save(data):
+    import hive_lock      # host+pid temp name: pids repeat across nodes
     os.makedirs(HIVE_DIR, exist_ok=True)
-    tmp = HEALTH_FILE + f".{os.getpid()}.tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp, HEALTH_FILE)
+    # load() reads a file that does not parse as "no node is quarantined"; saving that
+    # would erase every quarantine, ban and release record. Refuse instead.
+    hive_lock.refuse_if_corrupt(HEALTH_FILE)
+    hive_lock.write_json(HEALTH_FILE, data, indent=2)
 
 
 # ── Slow nodes ───────────────────────────────────────────────────────────────
@@ -973,6 +1044,186 @@ def task_accepts_slow(task):
         return False
 
 
+# ── No new hold job on a node that was bad ──────────────────────────────────
+# Quarantine says "no task here"; this says "do not ask SLURM for a hold job here".
+# A quarantined node is never asked for — that has not changed. What is new is the
+# node that LEAVES quarantine while one of its cards is still dead:
+#
+#   evc43 has one dead card and one good. Every time the good card's hold job answered
+#   twice the node was released, `pool add` and the queued hold jobs stopped excluding
+#   it, and SLURM handed the dead card — the only free one — to the next hold job:
+#   seven of them, an hour each (2026-10-05 … 10-11).
+#
+# So when hive has to cancel a hold job for a broken GPU, no new one is asked for on
+# that node until `no_apply_until`: APPLY_BAN_SECS on, doubling with every further
+# cancellation there (`apply_bans`), at most APPLY_BAN_MAX, and rolled forward by every
+# failed check in the meantime. A release of the node does not end it. When it is over
+# and the node is not quarantined, a hold job may land there again — on trial: it is
+# not one of `ban_witness` (the hold jobs that were there), so it is cancelled after
+# PROBATION_FAILS failed checks instead of an hour of them. The record lapses
+# BAN_MEMORY after the last cancellation, or when a later hold job has shown itself
+# healthy and the last cancellation is more than APPLY_BAN_MAX ago (a healthy answer
+# sooner may come from the node's other card). Whole nodes that are dead (wedged
+# driver, no devices) are not what this is for: they stay quarantined, hence excluded,
+# until a reboot or a canary says otherwise — none has ever recovered any other way.
+APPLY_BAN_SECS  = 2 * 3600
+APPLY_BAN_MAX   = 24 * 3600
+BAN_MEMORY      = 7 * 86400  # after the last cancellation the node is like any other
+PROBATION_FAILS = 2          # failed checks that cancel a hold job on a node with a record
+PROBATION_MIN_SECS = 300     # ...the first and the last of them at least this far apart
+PROBATION_MAX_PER_DAY = 12   # such cancellations a day (the others: RELEASE_MAX_PER_DAY)
+WITNESS_KEEP    = 512
+
+
+def _num(v, default=0.0):
+    try:
+        v = float(v)
+        return v if v == v and abs(v) != float("inf") else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def apply_bans(rec, now=None):
+    """Hold jobs hive cancelled on this node that still count (>= 0): none once the
+    last one is BAN_MEMORY ago, and none in a record that does not say when."""
+    now = now if now is not None else time.time()
+    if not isinstance(rec, dict):
+        return 0
+    n = int(min(max(_num(rec.get("apply_bans")), 0), 64))
+    t = _num(rec.get("ban_t"))
+    return n if n and 0 < t <= now + 60 and now - t < BAN_MEMORY else 0
+
+
+def ban_secs(rec, now=None):
+    """How long after a fault no hold job is asked for on a node with this record."""
+    return min(APPLY_BAN_SECS * 2 ** max(apply_bans(rec, now) - 1, 0), APPLY_BAN_MAX)
+
+
+def ban_until(rec, now=None):
+    """Epoch until which no hold job is asked for on the node; 0 = no ban. A value
+    further away than any ban can be is one we did not write: read as the longest."""
+    now = now if now is not None else time.time()
+    until = _num(rec.get("no_apply_until")) if isinstance(rec, dict) else 0
+    return min(until, now + APPLY_BAN_MAX) if until > now else 0
+
+
+def note_fault(rec, now=None):
+    """Evidence that a node WITH A RECORD is bad now (quarantined again, a failed
+    check): no new hold job before ban_secs from here. Never shortens a ban; does
+    nothing for a node hive never cancelled a hold job on. Returns True if it changed."""
+    now = now if now is not None else time.time()
+    if not apply_bans(rec, now):
+        return False
+    new = round(max(ban_until(rec, now), now + ban_secs(rec, now)), 1)
+    changed = rec.get("no_apply_until") != new
+    rec["no_apply_until"] = new
+    return changed
+
+
+def _jid_key(j):
+    return (1, int(j)) if str(j).isdigit() else (0, 0)       # job ids last, newest at the end
+
+
+def witnesses(rec, jids, others):
+    """The witness list after a cancellation: those of the last one (still the same
+    cards), the cancelled job(s), and the node's other hold jobs — or None, "cannot
+    say", when the caller does not know the others or the old list cannot be read.
+    The newest WITNESS_KEEP job ids are kept."""
+    old = rec.get("ban_witness") if isinstance(rec, dict) else None
+    if others is None or ("ban_witness" in (rec or {}) and not isinstance(old, list) and apply_bans(rec)):
+        return None
+    try:
+        names = {str(j) for j in (old or [])} | {str(j) for j in jids} | {str(j) for j in others}
+    except TypeError:
+        return None
+    return sorted(names, key=lambda j: (_jid_key(j), j))[-WITNESS_KEEP:]
+
+
+def no_apply_nodes(data=None, now=None):
+    """Nodes no hold job may be asked for on — what `hive pool add` and the queued hold
+    jobs exclude: every quarantined node, as ever, and every node whose ban is running,
+    whatever its state."""
+    data = data if data is not None else load()
+    now = now if now is not None else time.time()
+    out = set()
+    for n, r in (data.get("nodes") or {}).items():
+        if isinstance(r, dict) and (r.get("state") == "quarantined" or ban_until(r, now)):
+            out.add(n)
+    return out
+
+
+def adopt_legacy(data, jobs_on, now=None):
+    """Bring the node records in line with "released_jobs". Two things, each once:
+
+    * a `no_apply_until` further away than any ban can be (not ours) is cut to the
+      longest ban from now, so that it ends;
+    * a hold job cancelled in the last 24 h that is not in its node's record yet (the
+      entry has no "banned": cancelled before there was a ban, or by an older scheduler
+      still running during an upgrade) is added to it — one more cancellation, a ban
+      from now, the hold jobs that are there (`jobs_on`: {node: [jid]}) as witnesses.
+      `jobs_on` None = the node DB is not to be trusted now: this waits, for a witness
+      list that misses a hold job would put that job on trial.
+
+    Returns True if anything changed."""
+    now = now if now is not None else time.time()
+    changed = False
+    for rec in (data.get("nodes") or {}).values():
+        if isinstance(rec, dict) and _num(rec.get("no_apply_until")) > now + APPLY_BAN_MAX + 60:
+            rec["no_apply_until"] = round(now + APPLY_BAN_MAX, 1)
+            changed = True
+    if not isinstance(jobs_on, dict):
+        return changed
+    fresh = {}
+    for e in released_jobs(data, 86400, now):
+        if not isinstance(e, dict) or e.get("failed") or e.get("banned"):
+            continue
+        node = e.get("node")
+        if not isinstance(node, str) or not 0 < _num(e.get("t")) <= now + 60:
+            continue
+        if isinstance((data.get("nodes") or {}).get(node), dict):
+            fresh.setdefault(node, []).append(e)
+    for node, entries in fresh.items():
+        rec = data["nodes"][node]
+        there = jobs_on.get(node)
+        rec.update({"ban_witness": witnesses(rec, [e.get("jid") for e in entries],
+                                             there if isinstance(there, (list, tuple, set)) else []),
+                    "apply_bans": apply_bans(rec, now) + len(entries), "ban_t": round(now, 1)})
+        note_fault(rec, now)
+        for e in entries:
+            e["banned"] = True
+        _hist(rec, "no_apply", until=rec.get("no_apply_until"), bans=rec["apply_bans"])
+        changed = True
+    return changed
+
+
+def is_probation_job(rec, jid, now=None):
+    """Did hold job `jid` come to a node hive had cancelled a hold job on? Only with a
+    witness list that can be read: without one nobody is on trial."""
+    witness = rec.get("ban_witness") if isinstance(rec, dict) else None
+    if not isinstance(witness, list) or not apply_bans(rec, now):
+        return False
+    return str(jid) not in {str(j) for j in witness}
+
+
+def proved(data, node, jid, now=None):
+    """Hold job `jid` works on `node` (a healthy probe through it, or its task ran).
+    The node's record is cleared if the job came after the last cancellation there —
+    it is not a witness — and that cancellation is more than APPLY_BAN_MAX ago: sooner,
+    the healthy card may be the node's other one. Returns True if it was cleared."""
+    now = now if now is not None else time.time()
+    rec = (data.get("nodes") or {}).get(node)
+    if not isinstance(rec, dict) or "ban_t" not in rec:
+        return False
+    if ban_until(rec, now) or (apply_bans(rec, now) and (
+            not is_probation_job(rec, jid, now)
+            or now - _num(rec.get("ban_t")) < APPLY_BAN_MAX)):
+        return False
+    for k in ("apply_bans", "ban_t", "ban_witness", "no_apply_until"):
+        rec.pop(k, None)
+    _hist(rec, "proved", job=str(jid))
+    return True
+
+
 def quarantined_nodes(data=None):
     """Set of node names currently quarantined."""
     data = data if data is not None else load()
@@ -1001,6 +1252,7 @@ def quarantine(data, node, reason, source, reporter=None):
     if fresh:
         rec["since"] = now
         rec.pop("hold_fails", None)         # evidence against its hold jobs starts here
+    note_fault(rec, now)                    # a node with a record: its ban starts over
     _hist(rec, "quarantine", reason=reason, source=source)
     return fresh
 
@@ -1011,6 +1263,9 @@ def release(data, node, reason, source):
     rec.update({"state": "ok", "strikes": 0, "ok_streak": 0, "released_at": time.time(),
                 "release_reason": reason})
     rec.pop("hold_fails", None)
+    if source != "auto":                    # somebody vouches for the node: all of it
+        for k in ("no_apply_until", "apply_bans", "ban_t", "ban_witness"):
+            rec.pop(k, None)
     _hist(rec, "release", reason=reason, source=source)
     return was
 
@@ -1101,6 +1356,7 @@ def record_check(data, node, verdict, detail=""):
         rec["strikes"] = int(rec.get("strikes", 0)) + 1
         rec["until"] = now + QUARANTINE_MIN_SECS
         rec["reason"] = f"CUDA probe failed: {detail}"
+        note_fault(rec, now)
         return "extended"
     return None
 

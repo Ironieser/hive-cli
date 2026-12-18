@@ -24,26 +24,21 @@ LIBEXEC_DIR = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, LIBEXEC_DIR)
 import hive_health as hh   # noqa: E402
 import hive_events as ev   # noqa: E402
+import hive_lock as hl     # noqa: E402
 
 HIVE_DIR   = hh.HIVE_DIR
 QUEUE_LOCK = os.path.join(HIVE_DIR, "queue.lock")
 NODE_DB    = os.path.join(HIVE_DIR, "node_monitor.json")
+QUEUE_FILE = os.path.join(HIVE_DIR, "queue.json")
 
 C_RESET = "\033[0m"; C_BOLD = "\033[1m"; C_GREEN = "\033[32m"
 C_YELLOW = "\033[33m"; C_RED = "\033[31m"; C_DIM = "\033[2m"
 
 
-class QueueLock:
-    """Same lock every writer of the health file holds (scheduler cycle, this CLI)."""
-    def __enter__(self):
-        os.makedirs(HIVE_DIR, exist_ok=True)
-        self._fd = open(QUEUE_LOCK, "w")
-        fcntl.flock(self._fd, fcntl.LOCK_EX)
-        return self
-
-    def __exit__(self, *_):
-        fcntl.flock(self._fd, fcntl.LOCK_UN)
-        self._fd.close()
+def QueueLock():
+    """Same lock every writer of the health file holds (scheduler cycle, this CLI) —
+    across nodes, see hive_lock.py."""
+    return hl.SharedLock(QUEUE_LOCK)
 
 
 def _ago(epoch):
@@ -69,6 +64,40 @@ def _hold_jobs_on(node):
     return [(j, i) for j, i in jobs.items() if i.get("node") == node]
 
 
+def _jobs_running_tasks():
+    """SLURM job ids of the hold jobs a task of ours runs on, per queue.json."""
+    try:
+        with open(QUEUE_FILE) as f:
+            tasks = json.load(f).get("tasks", {})
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return set()
+    return {str(t["slurm_jobid"]) for t in tasks.values()
+            if isinstance(t, dict) and t.get("state") == "running" and t.get("slurm_jobid")}
+
+
+def _is_cpu_hold_job(info):
+    """Same rule as hive-sched's is_cpu_hold_job: a listed card wins, then cpu_only."""
+    if info.get("gpu"):
+        return False
+    only = info.get("cpu_only")
+    return only if isinstance(only, bool) else info.get("status") == "cpu"
+
+
+def _card_in_use(jid, info, running):
+    """Why a CUDA context could fail through this hold job on a card that works, or ''.
+    A full card fails cuMemAlloc (feedback #39: evc101 via 897286, 79G/80G). Same
+    thresholds as the scheduler's health_probe."""
+    if str(jid) in running:
+        return "a task runs on it"
+    for g in info.get("gpu") or []:
+        if not isinstance(g, dict):
+            continue
+        util, used = g.get("util") or 0, g.get("mem_used") or 0
+        if util >= 5 or used >= 500:
+            return f"card in use at the last poll ({used} MB, {util}%)"
+    return ""
+
+
 def cmd_list(args):
     data = hh.load()
     nodes = data.get("nodes", {})
@@ -88,10 +117,28 @@ def cmd_list(args):
               f"{_ago(r.get('last_check')):<14} {(r.get('last_result') or '—')[:24]:<24} "
               f"{(r.get('reason') or r.get('release_reason') or '')[:60]}")
     q = hh.quarantined_nodes(data)
+    # New hold jobs: quarantined nodes are never asked for; say which others are not,
+    # until when, and where the next hold job is on trial.
+    import time as _t
+    now = _t.time()
+    notes = []
+    for node in sorted(nodes):
+        r = nodes[node]
+        if not isinstance(r, dict):
+            continue
+        until, bans = hh.ban_until(r, now), hh.apply_bans(r, now)
+        if until:
+            notes.append(f"{node} none until {_t.strftime('%m-%d %H:%M', _t.localtime(until))}"
+                         + (f" (×{bans})" if bans else ""))
+        elif bans and r.get("state") != "quarantined":
+            notes.append(f"{node} open, the next one is on trial (×{bans})")
     print()
-    print(f"  {C_DIM}{len(q)} quarantined · re-probed every {hh.HEALTH_CHECK_SECS // 60} min by "
-          f"the scheduler · released after {hh.HEALTH_OK_STREAK} healthy probes · "
-          f"file: {hh.HEALTH_FILE}{C_RESET}")
+    if notes:
+        print(f"  {C_DIM}new hold jobs: {' · '.join(notes)}{C_RESET}")
+        print(f"  {C_DIM}  (a node hive cancelled a hold job on is not asked for again for "
+              f"{hh.APPLY_BAN_SECS // 3600} h, doubling each time, at most "
+              f"{hh.APPLY_BAN_MAX // 3600} h; a hold job that lands there afterwards is "
+              f"cancelled after {hh.PROBATION_FAILS} failed checks){C_RESET}")
     # Hold jobs the scheduler cancelled because their own GPU was broken.
     gone = [e for e in hh.released_jobs(data, 7 * 86400) if not e.get("failed")]
     if gone:
@@ -144,20 +191,36 @@ def cmd_clear(args):
 
 def cmd_check(args):
     node = args.node
-    holds = _hold_jobs_on(node)
+    # A CPU hold job has no card to probe: the probe would fail there and quarantine
+    # the node. Of the others, an idle one first.
+    holds = [(j, i) for j, i in _hold_jobs_on(node) if not _is_cpu_hold_job(i)]
     if not holds:
-        print(f"{C_RED}No hold job on {node} in node_monitor.json — nothing to probe through.{C_RESET}")
+        print(f"{C_RED}No GPU hold job on {node} in node_monitor.json — nothing to probe through.{C_RESET}")
         sys.exit(1)
-    jid = holds[0][0]
+    running = _jobs_running_tasks()
+    jid, in_use = min(((j, _card_in_use(j, i, running)) for j, i in holds),
+                      key=lambda h: bool(h[1]))
     print(f"Probing {node} via hold job {jid} (creating a CUDA context)...", flush=True)
+    if in_use:
+        print(f"  {C_YELLOW}every hold job there is in use; {jid}: {in_use}{C_RESET}")
     verdict, detail = hh.cuda_probe(jid)
     col = {"ok": C_GREEN, "fail": C_RED}.get(verdict, C_YELLOW)
     print(f"  {col}{verdict}{C_RESET} {detail}")
+    if verdict == "fail" and in_use:
+        # Not evidence against the node: record that a check ran, nothing more.
+        with QueueLock():
+            data = hh.load()
+            hh.record_check(data, node, None, f"{hh.CARD_IN_USE_DETAIL}: {detail}".rstrip(": "))
+            hh.save(data)
+        print(f"  {C_YELLOW}not counted: the card is in use, a failure there does not show "
+              f"the node to be broken{C_RESET}")
+        sys.exit(1)
     with QueueLock():
         data = hh.load()
         outcome = hh.record_check(data, node, verdict, detail)
         if verdict == "ok":
             hh.hold_check(data, node, jid, verdict)     # healthy: no case against the hold job
+            hh.proved(data, node, jid)
         if verdict == "fail" and data["nodes"][node].get("state") != "quarantined":
             hh.quarantine(data, node, f"CUDA probe failed: {detail}", "verify")
             outcome = "quarantined"
@@ -191,8 +254,14 @@ def build_parser():
 def main():
     args = build_parser().parse_args()
     cmd = args.command or "list"
+    # hh.load() reads a file that does not parse as "no records": say so instead.
+    hl.refuse_if_corrupt(hh.HEALTH_FILE)
     {"list": cmd_list, "report": cmd_report, "clear": cmd_clear, "check": cmd_check}[cmd](args)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (hl.CorruptFile, hl.LockLost) as e:
+        print(f"hive health: {e}", file=sys.stderr)
+        sys.exit(3)

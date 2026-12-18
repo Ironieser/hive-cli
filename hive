@@ -26,6 +26,56 @@ export POLL_BIN="${POLL_BIN:-${HIVE_LIBEXEC}/hive-poll}"
 
 mkdir -p "$HIVE_DIR"
 
+# ── Home cluster ──────────────────────────────────────────────────────────────
+# ~/.hive is on a filesystem that more than one SLURM cluster can mount (Newton and
+# Stokes share /lustre). hive belongs to ONE of them: its scheduler started on the
+# other sees that cluster's SLURM, finds no hold job, and its heartbeat keeps the
+# right one from starting. $HIVE_DIR/home_cluster — "<ClusterName> [login host ...]",
+# e.g. "newton evuser1 evuser2" — says which. On any other cluster every hive command
+# is run on the first of those hosts that answers (ssh, same directory, same HIVE_*
+# variables, arguments quoted one by one). No such file = this never happens.
+# HIVE_NO_FORWARD=1 runs here regardless (the daemons still refuse to start).
+_home_cluster=""; _home_hosts=""
+if [[ -z "${HIVE_NO_FORWARD:-}" && -r "${HIVE_DIR}/home_cluster" ]]; then
+    read -r _home_cluster _home_hosts < "${HIVE_DIR}/home_cluster" || true
+fi
+if [[ -n "$_home_cluster" ]]; then
+    # What `scontrol` says here, remembered per host: it does not change.
+    _here_file="${HIVE_DIR}/cluster-of/$(hostname -s)"
+    _here="$(cat "$_here_file" 2>/dev/null || true)"
+    if [[ -z "$_here" ]]; then
+        _here="$(env -u SLURM_CONF scontrol show config 2>/dev/null | awk '$1 == "ClusterName" && !n++ {print $3}' || true)"
+        if [[ -n "$_here" ]]; then
+            mkdir -p "${HIVE_DIR}/cluster-of" && echo "$_here" > "$_here_file" || true
+        fi
+    fi
+    if [[ "$_here" != "$_home_cluster" ]]; then
+        if [[ -z "$_home_hosts" ]]; then
+            echo "hive: this is cluster '${_here:-unknown}', hive runs on '$_home_cluster' — run it there" >&2
+            exit 3
+        fi
+        _remote="cd $(printf '%q' "$PWD") 2>/dev/null || cd; exec env"
+        for _v in $(compgen -v HIVE_ || true); do
+            [[ "$_v" == HIVE_SELF || "$_v" == HIVE_ROOT || "$_v" == HIVE_LIBEXEC ]] && continue
+            _remote+=" $(printf '%q' "${_v}=${!_v}")"
+        done
+        _remote+=" $(printf '%q' "$HIVE_SELF")"
+        for _a in "$@"; do _remote+=" $(printf '%q' "$_a")"; done
+        _ssh=(ssh -o BatchMode=yes -o ConnectTimeout=8 -o LogLevel=ERROR -o ControlMaster=auto
+              -o "ControlPath=${HOME}/.ssh/hive-%C" -o ControlPersist=10m)
+        [[ -t 0 && -t 1 ]] && _ssh+=(-t)
+        for _h in $_home_hosts; do
+            # Asked first, so that a command is never sent twice: ssh's own 255 cannot
+            # be told from the command's.
+            if "${_ssh[@]}" "$_h" true </dev/null 2>/dev/null; then
+                exec "${_ssh[@]}" "$_h" "$_remote"
+            fi
+        done
+        echo "hive: cluster '$_home_cluster' cannot be reached (tried: $_home_hosts)" >&2
+        exit 255
+    fi
+fi
+
 # ── Python resolution for hive top ────────────────────────────────────────────
 _resolve_python() {
     local py="${HIVE_PYTHON:-}"

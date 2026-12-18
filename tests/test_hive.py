@@ -702,6 +702,32 @@ hs.run_one_cycle()
 chk("canary came back healthy twice -> released (squeue: Invalid job id)", hrec("evcC")["state"] == "ok")
 mock("mock_canary_purged")
 
+# (2b) a canary asks for the account and the cards its partition requires (Slurm 25.11
+# on Newton refuses a job without --account, and highgpu with fewer than 4 cards)
+_pc = os.path.join(hs.HIVE_DIR, "pool_config.json")
+_pc_old = open(_pc).read() if os.path.exists(_pc) else None
+_env_acct = os.environ.pop("SBATCH_ACCOUNT", None)
+chk("canary without account / partition_min_gpus: one card, SLURM's default account",
+    hh.canary_slurm_args("gpu") == ["--gres=gpu:1"])
+open(_pc, "w").write(json.dumps({"account": "acct1", "partition_min_gpus": {"gpu": 4, "bad": "x"}}))
+chk("canary: account and the partition's minimum cards from pool_config.json",
+    hh.canary_slurm_args("gpu") == ["--account=acct1", "--gres=gpu:4"]
+    and hh.canary_slurm_args("preemptable") == ["--account=acct1", "--gres=gpu:1"]
+    and hh.canary_slurm_args("bad") == ["--account=acct1", "--gres=gpu:1"]
+    and hh.canary_slurm_args(None) == ["--account=acct1", "--gres=gpu:1"])
+quarantine_old("evcA"); mock("mock_sbatch.log"); mock("mock_canary_state", "RUNNING")
+hs.run_one_cycle()
+_sb = open(os.path.join(hs.HIVE_DIR, "mock_sbatch.log")).read()
+chk("...and the submitted canary carries them", "--account=acct1" in _sb and "--gres=gpu:4" in _sb
+    and "--gres=gpu:1" not in _sb)
+mock("mock_canary_state"); mock("mock_sbatch.log")
+if _pc_old is None:
+    os.remove(_pc)
+else:
+    open(_pc, "w").write(_pc_old)
+if _env_acct is not None:
+    os.environ["SBATCH_ACCOUNT"] = _env_acct
+
 # (3) canary on a node that is still broken -> quarantine re-armed, next one in 6 h
 quarantine_old("evcB"); mock("mock_sbatch.log")
 os.environ["HIVE_CUDA_PROBE_CMD"] = "echo 'CUDA_PROBE fail cuCtxCreate=999'"
@@ -991,12 +1017,11 @@ reset_health(); reset_sched_state()
 import fcntl as _fc
 _lock_free, _real_lp2 = [], hs.live_probe
 def _probe_checks_lock(jid, **kw):
-    fd = open(hs.QUEUE_LOCK, "w")
-    try:
-        _fc.flock(fd, _fc.LOCK_EX | _fc.LOCK_NB); _lock_free.append(True); _fc.flock(fd, _fc.LOCK_UN)
-    except OSError:
-        _lock_free.append(False)
-    fd.close(); time.sleep(1.0)
+    # queue.lock is held iff its lease directory exists (hive_lock.SharedLock). The
+    # flock used to be tried here with LOCK_NB — the three probe threads then collided
+    # with each other (1 run in 6), not with the scheduler.
+    _lock_free.append(not os.path.exists(hs.QUEUE_LOCK + ".d"))
+    time.sleep(1.0)
     return {"ok": True, "util": 0, "mem_used": 10, "mem_total": 81920, "cuda": "ok", "cuda_detail": ""}
 hs.live_probe = _probe_checks_lock
 wdb({str(700 + i): node(f"p{i}", 72000) for i in range(3)})
@@ -2095,6 +2120,102 @@ chk("without --same-node the same pool is not enough",
     {rq()[k].get("pending_reason") for k in ("1030", "1031")} == {"waiting_for_gang"})
 for k in (1030, 1031): _rc(hq.cmd_cancel, _apR.Namespace(id=k, array=None, force=True))
 
+# 2026-11-02: one partition per gang, --same-node = one node, NCCL set up per placement.
+print("== gangs: one partition, --same-node = one node, NCCL env ==")
+_lp_g, _pc_g = hs.live_probe, os.path.join(hs.HIVE_DIR, "pool_config.json")
+_cfg_g = json.load(open(_pc_g)) if os.path.exists(_pc_g) else {}
+json.dump(dict(_cfg_g, prefer_partitions=["highgpu"], gang_env={"NCCL_NET_GDR_LEVEL": "LOC"}),
+          open(_pc_g, "w"))
+hs.live_probe = lambda jid, **kw: _ok()
+def _pn(name, part):
+    return dict(node(name, 72000), partition=part)
+def _gang(nid, **kw):
+    json.dump({"version": 1, "next_id": nid, "tasks": {}}, open(hs.QUEUE_FILE, "w"))
+    _rc(hq.cmd_submit, _nsR(name="g", nodes=2, cmd_or_file=
+        'echo "ENV p2p=${NCCL_P2P_DISABLE-unset} cumem=${NCCL_CUMEM_ENABLE-unset} '
+        'gdr=${NCCL_NET_GDR_LEVEL-unset}"; sleep 1', **kw))
+    for _ in range(2):
+        hs.run_one_cycle(); time.sleep(0.3)
+    return rq()
+def _settle(q):
+    time.sleep(1.2); hs.run_one_cycle()
+    for k in q:
+        if rq()[k]["state"] in ("pending", "running"):
+            _rc(hq.cmd_cancel, _apR.Namespace(id=int(k), array=None, force=True))
+reset_health(); reset_sched_state()
+wdb({"700": _pn("h1", "highgpu"), "701": _pn("n1", "normal"), "702": _pn("n2", "normal")})
+q = _gang(1100)
+chk("highgpu + normal is not a gang: one highgpu node, two normal -> the two normal",
+    sorted(q[k].get("node") for k in ("1100", "1101")) == ["n1", "n2"])
+_settle(q)
+wdb({"700": _pn("h1", "highgpu"), "701": _pn("n1", "normal"), "702": _pn("h2", "highgpu")})
+q = _gang(1110)
+chk("...and with two of each kind the preferred partition is taken",
+    sorted(q[k].get("node") for k in ("1110", "1111")) == ["h1", "h2"])
+_lg = open(q["1110"]["log"]).read()
+chk("members on different nodes: gang_env applied, no P2P/cuMem override",
+    "ENV p2p=unset cumem=unset gdr=LOC" in _lg)
+_settle(q)
+wdb({"700": _pn("h1", "highgpu"), "701": _pn("n1", "normal")})
+_pr3.clear(); hs.live_probe = lambda jid, **kw: (_pr3.append(jid), _ok())[1]
+q = _gang(1120)
+chk("one node per partition: the gang waits, and nothing is probed for it",
+    {q[k].get("pending_reason") for k in ("1120", "1121")} == {"waiting_for_gang"} and _pr3 == [])
+_settle(q); hs.live_probe = lambda jid, **kw: _ok()
+# --same-node: y and z have one free hold job each and sort first; x has two.
+wdb({"700": _pn("y", "highgpu"), "701": _pn("z", "highgpu"),
+     "702": _pn("x", "highgpu"), "703": _pn("x", "highgpu")})
+q = _gang(1130, same_node=True)
+chk("--same-node puts both members on the one node with two free hold jobs (#41)",
+    [q[k].get("node") for k in ("1130", "1131")] == ["x", "x"]
+    and q["1130"].get("gang_hosts") == "x,x")
+_lg = open(q["1130"]["log"]).read()
+chk("members sharing a node get NCCL_P2P_DISABLE=1 NCCL_CUMEM_ENABLE=0 (+ gang_env)",
+    "ENV p2p=1 cumem=0 gdr=LOC" in _lg)
+_settle(q)
+wdb({"700": _pn("y", "highgpu"), "701": _pn("z", "highgpu")})
+q = _gang(1140, same_node=True)
+chk("--same-node with no node holding two free hold jobs: waits, never spreads",
+    {q[k].get("pending_reason") for k in ("1140", "1141")} == {"waiting_for_gang"}
+    and {q[k]["state"] for k in ("1140", "1141")} == {"pending"})
+_settle(q)
+wdb({"700": _pn("x", "highgpu"), "701": _pn("x", "highgpu")})
+json.dump({"version": 1, "next_id": 1150, "tasks": {}}, open(hs.QUEUE_FILE, "w"))
+_rc(hq.cmd_submit, _nsR(name="g", nodes=2, same_node=True, cmd_or_file=
+    'NCCL_P2P_DISABLE=0; echo "ENV p2p=$NCCL_P2P_DISABLE"; sleep 1'))
+for _ in range(2):
+    hs.run_one_cycle(); time.sleep(0.3)
+q = rq()
+chk("a value the command sets itself wins over hive's default (it runs after the export)",
+    "ENV p2p=0" in open(q["1150"]["log"]).read())
+_settle(q)
+# red team, 2026-11-02: a group a member finds nothing in must not hold up the next one.
+_pr3.clear(); hs.live_probe = lambda jid, **kw: (_pr3.append(jid), _ok())[1]
+wdb({"700": _pn("h1", "highgpu"), "701": dict(_pn("h2", "highgpu"), time_left_secs=3600),
+     "702": _pn("n1", "normal"), "703": _pn("n2", "normal")})
+q = _gang(1160, est_runtime="4h")
+chk("highgpu has one node with walltime for a 4h gang: it goes to normal, not waits",
+    sorted(q[k].get("node") or "" for k in ("1160", "1161")) == ["n1", "n2"])
+_settle(q)
+wdb({"700": _pn("x", "highgpu"), "701": dict(_pn("x", "highgpu"), gpu=[], cpu_only=True, status="cpu"),
+     "702": _pn("y", "highgpu"), "703": _pn("y", "highgpu")})
+q = _gang(1170, same_node=True)
+chk("--same-node: a CPU hold job is no card — the members go to y, not wait on x",
+    [q[k].get("node") for k in ("1170", "1171")] == ["y", "y"])
+_settle(q); hs.live_probe = lambda jid, **kw: _ok()
+wdb({"700": dict(_pn("a", "highgpu"), partition=None), "701": _pn("b", "normal")})
+q = _gang(1180)
+chk("a hold job whose partition is unknown is a group of its own: no spread through it",
+    {q[k]["state"] for k in ("1180", "1181")} == {"pending"})
+_settle(q)
+chk("gang_env ignores names that are not variable names, and values with a NUL",
+    hs.gang_env({}) == {"NCCL_NET_GDR_LEVEL": "LOC"}
+    and (json.dump(dict(_cfg_g, gang_env={"A B": "1", "N": "a\u0000b", "OK": "2"}), open(_pc_g, "w"))
+         or hs.gang_env({}) == {"OK": "2"}))
+json.dump(dict(_cfg_g, gang_env={"T": True, "U": "1"}), open(_pc_g, "w"))
+chk("...and booleans", hs.gang_env({}) == {"U": "1"})
+json.dump(_cfg_g, open(_pc_g, "w")); hs.live_probe = _lp_g; wdb({}); wq({})
+
 # B1 — autoscale. It counts hold jobs by asking SLURM, and does nothing when unsure.
 C = {"preset": "highgpu", "min_nodes": 4, "max_nodes": 6, "time": "7-00:00:00",
      "renew_before": 12 * 3600, "until": "2099-01-01"}
@@ -2107,6 +2228,45 @@ chk("at most MAX_PER_RUN at a time", hauto.plan(C, [], set(), [])[0] == hauto.MA
 chk("queued hold jobs count as on their way", hauto.plan(C, HJ(2) + HJ(2, state="PENDING", first=6010), set(), [])[0] == 0)
 chk("hold jobs about to expire are replaced before they do",
     hauto.plan(C, HJ(4, left=6 * 3600), set(), [])[0] == 2)
+# ...but only while they are on their way: twelve hold jobs queued for three weeks read
+# as "29 usable of 10 wanted" while the running ones were a day from expiring (2026-10-09)
+_now = time.time()
+def PJ(n, start=None, age=7200, first=6020, part="highgpu"):
+    return [{"jid": str(first + i), "state": "PENDING", "node": "", "left": 600000,
+             "start": start, "queued_at": _now - age, "part": part} for i in range(n)]
+OFFER = (_now + 3 * 3600, "normal")          # SLURM: a new hold job would start in 3 h, in "normal"
+def PL(jobs, offer=OFFER, cfg=None):
+    return hauto.plan(cfg or C, jobs, set(), [], _now, offer=offer)
+chk("a queued hold job SLURM starts within renew_before counts", PL(HJ(2) + PJ(2, start=_now + 3 * 3600))[0] == 0)
+chk("one SLURM starts in three weeks does not, when a new one would be there in 3 h",
+    PL(HJ(2) + PJ(2, start=_now + 21 * 86400))[0] == 2)
+chk("...nor one with no start in sight", PL(HJ(2) + PJ(2))[0] == 2)
+chk("SLURM was not asked about a new one: every queued hold job stands in, as it always did",
+    PL(HJ(2) + PJ(2), offer=None)[0] == 0 and PL(HJ(2) + PJ(2, start=_now + 21 * 86400), offer=None)[0] == 0)
+chk("SLURM did not say when, or not where, a new one would start: the same",
+    PL(HJ(2) + PJ(2), offer=(None, ""))[0] == 0 and PL(HJ(2) + PJ(2), offer=(_now + 3 * 3600, ""))[0] == 0)
+chk("...and without an offer the figures read as they always did",
+    PL(HJ(2) + PJ(2), offer=None)[1] == "4 usable of 4 wanted"
+    and PL(HJ(1) + PJ(1), offer=None)[1] == "2 usable of 4 wanted, 2 in total")
+chk("a queued hold job whose partition is a list that names the new one's, or is not known, stands in",
+    PL(HJ(2) + PJ(2, part="normal,preemptable"))[0] == 0 and PL(HJ(2) + PJ(2, part=""))[0] == 0)
+chk("a queued hold job in the partition the new one would go to stands in: it is ahead there",
+    PL(HJ(2) + PJ(2, part="normal"))[0] == 0)
+chk("one that starts no later than a new one would stands in",
+    PL(HJ(2) + PJ(2, start=_now + 20 * 3600), offer=(_now + 40 * 3600, "normal"))[0] == 0
+    and PL(HJ(2) + PJ(2, start=_now + 20 * 3600), offer=(_now + 14 * 3600, "normal"))[0] == 2)
+chk("a new one counts whatever SLURM says of its start (QUEUE_GRACE), or every decision would submit again",
+    PL(HJ(2) + PJ(2, age=60))[0] == 0 and PL(HJ(2) + PJ(2, age=60, start=_now + 21 * 86400))[0] == 0)
+chk("a queued hold job nothing is known about counts (not knowing is no reason to submit)",
+    PL(HJ(2) + [dict(j, queued_at=None) for j in PJ(2)])[0] == 0)
+chk("a start in the past is a plan SLURM did not keep: it does not make the job capacity",
+    PL(HJ(2) + PJ(2, start=_now - 30 * 86400))[0] == 2
+    and "2 queued with no start in time" in PL(HJ(2) + PJ(2, start=_now - 30 * 86400))[1])
+_n, _why = PL(HJ(2) + PJ(4))
+chk("queued hold jobs with no start in time still count towards max_nodes, and it says so",
+    _n == 0 and "max_nodes" in _why and "4 queued with no start in time" in _why)
+chk("renew_before 0: a queued hold job due within the hour still counts",
+    PL(HJ(2) + PJ(2, start=_now + 600), cfg=dict(C, renew_before=0))[0] == 0)
 chk("hold jobs on quarantined or slow nodes do not count as usable",
     hauto.plan(C, HJ(4, nodes=["bad", "bad", "g1", "g2"]), {"bad"}, [])[0] == 2)
 chk("...but they do count towards max_nodes",
@@ -2205,6 +2365,121 @@ _n, _why = hauto.run(set()); time.sleep(2.0)
 hauto.SUBMIT_TIMEOUT = _st
 chk("hive pool add killed by the timeout after it had submitted: the job is counted",
     len(hauto.load_state()["submitted"]) >= 1 and len(hauto.load_state()["submitted"]) >= len(real_submits()) - 1)
+# "fallback_presets": the preset SLURM starts in time, else the one it starts soonest
+def acfg2(**kw):
+    a = {"enabled": True, "min_nodes": 3, "max_nodes": 5, "preset": "highgpu", "time": "7-00:00:00",
+         "renew_before": "12h", "until": "2099-01-01", "fallback_presets": ["normal"]}
+    a.update(kw)
+    json.dump({"default": "normal", "presets": {"highgpu": {"script": os.path.join(hs.HIVE_DIR, "hold.slurm")},
+                                                "normal": {"script": os.path.join(hs.HIVE_DIR, "hold_n.slurm")}},
+               "autoscale": a}, open(_cfg, "w"))
+_hn = os.path.join(hs.HIVE_DIR, "hold_n.slurm")
+open(_hn, "w").write("#!/bin/bash\n#SBATCH -p normal\n#SBATCH --time=3-00:00:00\nsleep 1\n")
+_start = os.path.join(hs.HIVE_DIR, "mock_start")
+def starts(high=None, normal=None):
+    iso = lambda h: time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() + h * 3600))
+    open(_start, "w").write("".join(f"{f}|{iso(h)}|{p}\n" for f, h, p in (("hold.slurm", high, "highgpu"),
+                                                                          ("hold_n.slurm", normal, "normal"))
+                                    if h is not None))
+for bad, what in (("normal", "a string"), (["nosuch"], "an unknown preset"), ([3], "a number in the list")):
+    acfg2(fallback_presets=bad)
+    chk(f"off: fallback_presets is {what}", hauto.settings() is None)
+acfg2(fallback_presets=["highgpu", "normal", "normal"])
+chk("fallback_presets: the main preset and repeats are dropped", hauto.settings()["fallback_presets"] == ["normal"])
+for line, secs in (("--time=2-24:00:00   # three days", 259200), ("-t 12:00:00", 43200), ("-t12:00:00", 43200),
+                   ("--time 3-0", 259200), ("--time=1-12:00", 129600), ("--time=30:00", 1800),
+                   ("--time=12:0:0", 43200), ('--time="3-00:00:00"', 259200), ("-p normal -t 6:00:00", 21600),
+                   ("--time=720", 43200), ("--time=4320", 259200), ("--time=UNLIMITED", None),
+                   ("--time-min=1:00:00", None), ("--tasks-per-node=4", None), ("-p normal", None)):
+    open(_hn, "w").write(f"#!/bin/bash\n#SBATCH {line}\nsleep 1\n")
+    chk(f"the time a hold-job script asks for: #SBATCH {line}", hauto._script_time(_hn) == secs)
+open(_hn, "w").write("#!/bin/bash\n##SBATCH --time=1:00:00\n#SBATCH -t 2-0\n#SBATCH --time=6:00:00\nsleep 1\n")
+chk("...said twice: the shorter; a commented-out line is not read", hauto._script_time(_hn) == 21600)
+for line in ("--time=12:00:00", "--time=0-12", "-p normal -t 6:0:0", "--time=720"):
+    open(_hn, "w").write(f"#!/bin/bash\n#SBATCH {line}\nsleep 1\n")
+    chk(f"off: a fallback whose script asks for no more time than renew_before ({line})",
+        hauto.settings() is None and "renew_before" in hauto.check_settings()[1])
+open(_hn, "w").write("#!/bin/bash\n#SBATCH -p normal\n#SBATCH --time=4320\nsleep 1\n")
+chk("a fallback that asks for three days, in minutes, is fine", hauto.settings() is not None)
+open(_hn, "w").write("#!/bin/bash\n#SBATCH -p normal\n#SBATCH --time=3-00:00:00\nsleep 1\n")
+acfg(); fresh(""); starts(high=500, normal=1)
+chk("no fallback_presets: the configured preset, and SLURM is not asked",
+    hauto.choose_preset(hauto.settings())[:3] == ("highgpu", "7-00:00:00", None)
+    and not os.path.exists(os.path.join(hs.HIVE_DIR, "mock_sbatch.log")))
+acfg2(); starts(high=2, normal=1)
+chk("the preferred preset wins whenever it starts in time, even if another is sooner",
+    hauto.choose_preset(hauto.settings())[:2] == ("highgpu", "7-00:00:00"))
+starts(high=500, normal=3)
+_ch = hauto.choose_preset(hauto.settings())
+chk("the preferred one is weeks away, the fallback starts in time: the fallback, with its script's own time",
+    _ch[:2] == ("normal", "") and _ch[2][1] == "normal" and abs(_ch[2][0] - time.time() - 3 * 3600) < 60)
+starts(high=500, normal=60)
+chk("none starts in time: the one that starts soonest", hauto.choose_preset(hauto.settings())[0] == "normal")
+starts(high=60, normal=500)
+chk("...which may be the preferred one", hauto.choose_preset(hauto.settings())[0] == "highgpu")
+starts()
+chk("SLURM says nothing: the configured preset, and no offer",
+    hauto.choose_preset(hauto.settings())[:3] == ("highgpu", "7-00:00:00", None))
+starts(normal=40)
+chk("SLURM says nothing about the preferred one, the fallback is days away: still the preferred one",
+    hauto.choose_preset(hauto.settings())[:3] == ("highgpu", "7-00:00:00", None))
+starts(normal=3)
+chk("...but a fallback that starts in time is taken", hauto.choose_preset(hauto.settings())[0] == "normal")
+starts(high=500)
+chk("SLURM says nothing about the fallback, the preferred one is weeks away: the preferred one, and no "
+    "offer — so the hold jobs that wait in the fallback's partition still stand in",
+    hauto.choose_preset(hauto.settings())[:3] == ("highgpu", "7-00:00:00", None))
+starts(high=500, normal=3); open(os.path.join(hs.HIVE_DIR, "mock_test_only_fail"), "w").write("1")
+chk("SLURM cannot be asked about any preset: the configured one, no offer",
+    hauto.choose_preset(hauto.settings())[:3] == ("highgpu", "7-00:00:00", None))
+os.remove(os.path.join(hs.HIVE_DIR, "mock_test_only_fail"))
+fresh(""); starts(high=500, normal=3)
+_n, _why = hauto.run(set())
+chk("run(): submitted with the fallback's script and not with the main preset's --time",
+    _n == 2 and len(real_submits()) == 2 and all("hold_n.slurm" in l and "--time" not in l for l in real_submits())
+    and "normal would start in" in _why)
+# the queue as SLURM prints it: %S, %V and %P are read
+_old = ("6000|RUNNING|6-00:00:00|n0|2026-01-01T00:00:00|2026-01-01T00:00:00|highgpu\n"
+        "6001|PENDING|7-00:00:00||N/A|2026-01-01T00:00:00|highgpu\n"
+        "6002|PENDING|7-00:00:00||N/A|2026-01-01T00:00:00|highgpu\n")
+acfg2(max_nodes=9); fresh(_old); starts(high=500, normal=3)
+_j = hauto.observe()
+chk("observe(): start, submit time and partition of a queued hold job",
+    _j[1]["start"] is None and _j[1]["queued_at"] and _j[0]["start"] and _j[1]["part"] == "highgpu")
+_n, _why = hauto.run(set())
+chk("one running, two queued for months in a full partition, another starts in 3 h: two are submitted there",
+    _n == 2 and "1 usable of 3 wanted" in _why and all("hold_n.slurm" in l for l in real_submits()))
+_c, _o = _rc(hp2.cmd_autoscale, None)
+chk("hive pool autoscale: how many queued hold jobs count",
+    "4 queued (2 of them new or due to start in time)" in _o and "else normal" in _o)
+# ...and that is all: the two it submitted wait in "normal" with no start planned, but
+# they are ahead of any further one. Six more would fit under max_nodes.
+_t = time.time(); _tot = 0
+for k in range(1, 2 * 144):
+    _tot += hauto.run(set(), now=_t + k * 600)[0]
+chk("two days of decisions later: not one more (a slow queue is not filled up to max_nodes)",
+    _tot == 0 and len(real_submits()) == 2)
+# every partition is weeks away: the soonest gets the missing ones, once
+fresh(_old); starts(high=500, normal=400)
+_tot = sum(hauto.run(set(), now=_t + k * 600)[0] for k in range(2 * 144))
+chk("no partition starts in time: the missing ones go to the soonest, and then no more",
+    _tot == 2 and all("hold_n.slurm" in l for l in real_submits()))
+# the preferred partition is the soonest and hold jobs already wait there: nothing to gain
+fresh(_old); starts(high=60, normal=500)
+_n, _why = hauto.run(set())
+chk("the soonest partition is the one where hold jobs already wait: a full cluster gets no more of them",
+    _n == 0 and real_submits() == [] and "would not be there sooner" in _why)
+_c, _o = _rc(hp2.cmd_autoscale, None)
+chk("...and hive pool autoscale says the same", "would submit 0" in _o and "would not be there sooner" in _o)
+fresh("")
+_r = _sp.run([sys.executable, os.path.join(LIB, "hive-pool"), "add", "normal", "--dry-run", "--count", "3"],
+             capture_output=True, text=True)
+_r2 = _sp.run([sys.executable, os.path.join(LIB, "hive-pool"), "add", _hn, "--dry-run"],
+              capture_output=True, text=True)
+chk("hive pool add --dry-run (preset or script, any --count): SLURM's answer, and nothing is submitted",
+    _r.returncode == 0 and "to start at" in _r.stdout and "to start at" in _r2.stdout
+    and real_submits() == [] and open(_hold).read() == "")
+os.remove(_start); os.remove(_hn)
 # tied to use: "active_within"
 acfg(active_within="48h"); fresh("")
 open(ev.EVENTS_FILE, "w").close(); wq({})
@@ -3314,6 +3589,603 @@ os.environ.pop("HIVE_HEALTH_CANARY")
 hs.request_repoll = _rr2
 relcfg(False); mock("mock_jobinfo"); mock("mock_scancel.log")
 reset_health(); reset_sched_state()
+
+# ════════════════════════════════════════════════════════════════════════════
+print("== no new hold job on a node that was bad; the next one is on trial ==")
+# evc43, 2026-10-11: one dead card, one good. The good card's hold job released the
+# node, the exclusion went with it, and SLURM gave the dead card to the next hold job.
+_now = time.time()
+def _banned(k, t=None, **kw):
+    return dict({"state": "ok", "apply_bans": k, "ban_t": _now if t is None else t}, **kw)
+_d = {"nodes": {}}
+hh.quarantine(_d, "a", "x", "verify")
+chk("a quarantine alone starts no ban: the node is excluded while quarantined, as ever",
+    "no_apply_until" not in _d["nodes"]["a"] and hh.no_apply_nodes(_d) == {"a"})
+hh.release(_d, "a", "2 ok", "auto")
+chk("...and asked for again when it is released (evc101/104 flap and come back within the hour)",
+    hh.no_apply_nodes(_d) == set())
+_d = {"nodes": {"q": {"state": "quarantined", "source": "verify"},
+                "back": _banned(1, no_apply_until=_now + 60),
+                "over": _banned(3, no_apply_until=_now - 60),
+                "far": _banned(1, no_apply_until=1e300), "inf": _banned(1, no_apply_until=float("inf")),
+                "txt": _banned(1, no_apply_until="soon"), "junk": "x", "none": None}}
+chk("excluded: quarantined nodes and released ones whose ban runs; junk never raises",
+    hh.no_apply_nodes(_d) == {"q", "back", "far"})
+chk("a ban further away than any ban can be is read as the longest, not as for ever",
+    hh.ban_until(_d["nodes"]["far"], _now) == _now + hh.APPLY_BAN_MAX)
+chk("the ban doubles with every hold job cancelled there, up to a day",
+    [hh.ban_secs(_banned(k)) // 3600 for k in (0, 1, 2, 3, 4, 5, 60, 1e300, "x", -3, None)]
+    == [2, 2, 4, 8, 16, 24, 24, 24, 2, 2, 2])
+chk("a record lapses a week after the last cancellation, and one without a date counts for nothing",
+    hh.apply_bans(_banned(3, _now - hh.BAN_MEMORY - 1)) == 0 and hh.apply_bans({"apply_bans": 3}) == 0
+    and hh.apply_bans(_banned(3, _now + 9999)) == 0 and hh.apply_bans("x") == 0 and hh.apply_bans(_banned(3)) == 3)
+_r = _banned(1, no_apply_until=_now + 80000); hh.note_fault(_r, _now)
+chk("new evidence never shortens a ban", abs(_r["no_apply_until"] - (_now + 80000)) < 1)
+_r = {"state": "quarantined"}
+chk("...and starts none on a node without a record", not hh.note_fault(_r, _now) and "no_apply_until" not in _r)
+_d = {"nodes": {"a": _banned(1, state="quarantined", no_apply_until=_now - 1, until=0)}}
+hh.record_check(_d, "a", "fail", "cuInit=999")
+chk("a failed check on a node with a record rolls its ban forward",
+    hh.ban_until(_d["nodes"]["a"]) > time.time() + hh.APPLY_BAN_SECS - 60)
+chk("who is on trial: only with a witness list that can be read, and never a witness",
+    [hh.is_probation_job(_banned(1, ban_witness=w), "5") for w in (["4"], ["5"], [5], "5", None, {}, 7)]
+    == [True, False, False, False, False, False, False]
+    and not hh.is_probation_job(_banned(0, ban_witness=["4"]), "5") and not hh.is_probation_job(None, "5"))
+
+# the scheduler: cancel the hold job with the dead card -> ban, with the others as witnesses
+os.environ["HIVE_HEALTH_CANARY"] = "0"
+_rr3 = hs.request_repoll; hs.request_repoll = lambda *a, **k: None
+_synced = []
+_sx = hs.sync_excludes_async; hs.sync_excludes_async = lambda nodes: _synced.append(set(nodes))
+relcfg(True); dead(jobs=("6801", "6802"), good=("701", "702")); evidence("evcZ", "6801")
+hs.run_one_cycle()
+_r = hrec("evcZ")
+chk("cancelling a hold job bans the node for new ones and remembers who was there",
+    scancelled() == ["6801"] and hh.apply_bans(_r) == 1 and _r.get("ban_witness") == ["6801", "6802"]
+    and hh.ban_until(_r) > time.time() + hh.APPLY_BAN_SECS - 60)
+chk("...the ban is on disk before SLURM is asked, and in the event",
+    any(h.get("event") == "hold_job_released" and h.get("bans") == 1 for h in _r["history"])
+    and any('"pool_release"' in l and '"no_apply_until"' in l for l in open(ev.EVENTS_FILE)))
+# the node comes back through its good card: tasks yes, new hold jobs no
+_hp3 = hs.health_probe; hs.health_probe = lambda jid: ("ok", "secs=1")
+_h = hh.load(); _h["nodes"]["evcZ"]["until"] = time.time() - 1; hh.save(_h)
+wdb({"6802": node("evcZ", 72000), "701": node("goodnode", 72000), "702": node("goodnode", 72000)})
+for _ in range(2):
+    recheck("evcZ"); hs.run_one_cycle()
+_r = hrec("evcZ")
+chk("released through the hold job that was already there: usable again",
+    _r["state"] == "ok" and hh.quarantined_nodes() == set())
+chk("...but still not asked for, and its record stands (was: the dead card went to the next hold job)",
+    hh.no_apply_nodes() == {"evcZ"} and hh.apply_bans(_r) == 1 and _synced[-1] == {"evcZ"})
+chk("...`hive pool add` excludes it", hp.build_exclude(_scr, None, [], True)[1] == ["evcZ"])
+chk("...and hive health says until when", "evcZ none until" in _capture(hhealth.cmd_list, None))
+# the ban is over: open, and the next hold job is on trial
+_h = hh.load(); _h["nodes"]["evcZ"]["no_apply_until"] = time.time() - 1; hh.save(_h)
+chk("after the ban the node is asked for again", hh.no_apply_nodes() == set()
+    and "evcZ open, the next one is on trial" in _capture(hhealth.cmd_list, None))
+# a new hold job arrives on the dead card and fails verify
+_h = hh.load(); hh.quarantine(_h, "evcZ", "CUDA probe failed on verify: cuCtxCreate=999", "verify")
+_h["nodes"]["evcZ"].update(last_check=time.time(), since=time.time() - 3600); hh.save(_h)
+chk("quarantined again: its ban starts over", hh.ban_until(hrec("evcZ")) > time.time() + hh.APPLY_BAN_SECS - 60)
+wdb({"6802": node("evcZ", 72000, st="probe_failed"), "6803": node("evcZ", 72000, st="probe_failed"),
+     "701": node("goodnode", 72000), "702": node("goodnode", 72000)})
+mock("mock_jobinfo", "6802|RUNNING|evcZ\n6803|RUNNING|evcZ\n"); mock("mock_scancel.log")
+hs._health_checked.clear()
+evidence("evcZ", "6802", k=2, age=700); evidence("evcZ", "6803", k=1, age=0)
+hs.run_one_cycle()
+chk("on trial: one failed check is not enough, and the old hold job keeps its hour", scancelled() == [])
+evidence("evcZ", "6803", k=2, age=100); hs.run_one_cycle()
+chk("...nor two within minutes of each other", scancelled() == [])
+evidence("evcZ", "6803", k=2, age=700); hs.run_one_cycle()
+_r = hrec("evcZ"); _e = hh.load()["released_jobs"][-1]
+chk("...two checks apart are: the newcomer is cancelled after minutes, not an hour", scancelled() == ["6803"])
+chk("...the ban is twice as long, the witnesses are kept, the cancellation has its own daily limit",
+    hh.apply_bans(_r) == 2 and hh.ban_until(_r) > time.time() + 2 * hh.APPLY_BAN_SECS - 60
+    and _r["ban_witness"] == ["6801", "6802", "6803"]
+    and _e.get("probation") is True and hh.releases_today(hh.load(), probation=True) == 1
+    and hh.releases_today(hh.load()) == 1)
+_h = hh.load()
+_h["released_jobs"] += [{"jid": str(9000 + k), "node": "evcZ", "t": time.time(), "reason": "x", "probation": True}
+                        for k in range(hh.PROBATION_MAX_PER_DAY)]
+chk("the limits are separate, and each holds",
+    "nodes with a record" in hh.release_limit(_h, "evcZ", "7777")
+    and hh.release_limit(_h, "evcZ", "6802") == ""
+    and hh.release_limit({"released_jobs": "junk", "nodes": {}}, "n", "1") != ""
+    and hh.release_limit({"released_jobs": [{"t": "?"}] * 99, "nodes": {"n": _banned(1, ban_witness=[])}}, "n", "1") != "")
+# SLURM refuses, or the record cannot be written: no cancellation, so no ban for one
+dead(jobs=("6801",)); evidence("evcZ", "6801"); mock("mock_scancel_fail", "1")
+hs.run_one_cycle(); mock("mock_scancel_fail")
+_r = hrec("evcZ")
+chk("a scancel SLURM refused leaves no ban and no count",
+    not {"apply_bans", "ban_t", "ban_witness", "no_apply_until"} & set(_r) and hh.load()["released_jobs"][-1].get("failed") is True)
+dead(jobs=("6801",)); evidence("evcZ", "6801")
+_h = hh.load(); _sv = hh.save
+def _nosave(d): raise OSError("disk full")
+hh.save = _nosave
+_ok, _why = hh.release_hold_job(_h, "evcZ", "6801"); hh.save = _sv
+chk("a record that cannot be written: nothing is cancelled and the node is as it was",
+    not _ok and scancelled() == [] and "apply_bans" not in _h["nodes"]["evcZ"]
+    and _h["nodes"]["evcZ"]["hold_fails"]["6801"]["n"] == 3 and _h["released_jobs"] == [])
+# only a hold job that came later, and not too soon, clears the record
+_h = {"nodes": {"n": _banned(2, _now - hh.APPLY_BAN_MAX - 5, ban_witness=["1"]),
+                "soon": _banned(2, _now - 3600, ban_witness=["1"]),
+                "run": _banned(2, _now - hh.APPLY_BAN_MAX - 5, ban_witness=["1"], no_apply_until=_now + 50),
+                "lapsed": _banned(2, _now - hh.BAN_MEMORY - 5, ban_witness=["1"])}}
+chk("a healthy answer from a witness clears nothing", not hh.proved(_h, "n", "1") and hh.apply_bans(_h["nodes"]["n"]) == 2)
+chk("...nor one within a day of the cancellation (it may be the other card), nor while the ban runs",
+    not hh.proved(_h, "soon", "9") and not hh.proved(_h, "run", "9"))
+chk("...one from a hold job that came later does", hh.proved(_h, "n", "9") and "ban_t" not in _h["nodes"]["n"])
+chk("...a lapsed record is tidied away, and nothing happens where there is none",
+    hh.proved(_h, "lapsed", "1") and not hh.proved(_h, "n", "9") and not hh.proved(_h, "nope", "1"))
+_h = {"nodes": {"n": _banned(2, state="quarantined", ban_witness=["1"], no_apply_until=_now + 9)}}
+hh.release(_h, "n", "2 ok", "auto")
+chk("hive's own release keeps the record", hh.apply_bans(_h["nodes"]["n"]) == 2 and hh.no_apply_nodes(_h) == {"n"})
+hh.release(_h, "n", "by hand", "manual")
+chk("...a release by hand clears it", not {"no_apply_until", "apply_bans", "ban_t", "ban_witness"} & set(_h["nodes"]["n"]))
+# hold jobs cancelled before there was a ban
+def _legacy():
+    return {"nodes": {"q": {"state": "quarantined"}, "o": {"state": "ok"}, "x": {"state": "ok"}},
+            "released_jobs": [{"jid": "11", "node": "q", "t": time.time() - 3600},
+                              {"jid": "12", "node": "q", "t": time.time() - 90000},
+                              {"jid": "13", "node": "q", "t": time.time() - 60, "failed": True},
+                              {"jid": "14", "node": "o", "t": time.time() - 60},
+                              {"jid": "15", "node": "gone", "t": time.time() - 60}, "junk"]}
+_h = _legacy()
+chk("without a node DB to name the witnesses nothing is adopted", not hh.adopt_legacy(_h, None) and "ban_t" not in _h["nodes"]["q"])
+_h["released_jobs"] += [{"jid": "16", "node": ["x"], "t": time.time()}, {"jid": "17", "node": "x", "t": float("inf")}]
+chk("with one: the nodes of the last day's cancellations get a ban from now, whatever their state",
+    hh.adopt_legacy(_h, {"q": ["20"]}) and hh.apply_bans(_h["nodes"]["q"]) == 1
+    and _h["nodes"]["q"]["ban_witness"] == ["11", "20"] and hh.ban_until(_h["nodes"]["q"]) > time.time() + 7000
+    and hh.apply_bans(_h["nodes"]["o"]) == 1 and hh.no_apply_nodes(_h) == {"q", "o"}
+    and "ban_t" not in _h["nodes"]["x"] and not hh.adopt_legacy(_h, {}))
+# red team, 2026-10-11 (second round)
+hh.release(_h, "q", "by hand", "manual")
+chk("a release by hand stays: the same cancellation is not adopted a second time",
+    not hh.adopt_legacy(_h, {"q": ["20"]}) and hh.no_apply_nodes(_h) == {"o"})
+_h["released_jobs"].append({"jid": "30", "node": "o", "t": time.time() - 5})      # by an older scheduler
+chk("a cancellation by an older scheduler joins the record, with the hold jobs there as witnesses",
+    hh.adopt_legacy(_h, {"o": ["31"]}) and hh.apply_bans(_h["nodes"]["o"]) == 2
+    and _h["nodes"]["o"]["ban_witness"] == ["14", "30", "31"] and not hh.is_probation_job(_h["nodes"]["o"], "31"))
+_h = {"nodes": {"n": _banned(1, no_apply_until=1e18)}}
+chk("a ban from nowhere is cut to a day, once, so that it ends",
+    hh.adopt_legacy(_h, None) and abs(_h["nodes"]["n"]["no_apply_until"] - time.time() - hh.APPLY_BAN_MAX) < 5
+    and not hh.adopt_legacy(_h, None))
+_h = {"nodes": {"n": _banned(2, _now - hh.BAN_MEMORY - 5, ban_witness=["1"], no_apply_until=_now + 50)}}
+chk("a ban that is running is never cleared, whatever the rest of the record says", not hh.proved(_h, "n", "9"))
+chk("the caller does not know the node's other hold jobs: nobody is on trial there",
+    hh.witnesses(_banned(1, ban_witness=["1"]), ["2"], None) is None
+    and hh.witnesses(_banned(1, ban_witness="junk"), ["2"], ["3"]) is None
+    and hh.witnesses({}, ["2"], ["3", [4]]) == ["[4]", "2", "3"]
+    and hh.witnesses(_banned(1, ban_witness=["999999"]), ["1000000"], ["x"])[-2:] == ["999999", "1000000"])
+hs.health_probe = _hp3; hs.sync_excludes_async = _sx; hs.request_repoll = _rr3
+os.environ.pop("HIVE_HEALTH_CANARY", None)
+relcfg(False); mock("mock_jobinfo"); mock("mock_scancel.log")
+reset_health(); reset_sched_state(); hs._health_checked.clear(); hs._release_refused.clear()
+
+print("== hive health check picks an idle hold job; a full card is no evidence (#39) ==")
+def _hcheck(n):
+    try:
+        _capture(hhealth.cmd_check, _ap.Namespace(node=n))
+    except SystemExit as e:
+        return e.code
+_full = node("evcQ", 72000, st="busy"); _full["gpu"][0].update(util=100, mem_used=79000)
+_cpuh = dict(node("evcQ", 72000, st="cpu"), gpu=[], cpu_only=True)
+_seen, _cp39 = [], hh.cuda_probe
+def _probe39(verdict, detail=""):
+    def f(jid, timeout=None):
+        _seen.append(jid)
+        return verdict, detail
+    return f
+reset_health(); wq({}); wdb({"8001": _full, "8002": node("evcQ", 72000), "8003": _cpuh})
+hh.cuda_probe = _probe39("ok")
+_hcheck("evcQ")
+chk("the probe goes through the idle hold job, not the full one or the CPU one", _seen == ["8002"])
+_seen.clear()
+wq({"1": task(1, state="running", jid="8002", node="evcQ")})
+_hcheck("evcQ")
+chk("...nor through one a task of ours runs on, whatever the last poll saw", _seen == ["8001"])
+reset_health(); wq({}); wdb({"8001": _full, "8003": _cpuh}); _seen.clear()
+hh.cuda_probe = _probe39("fail", "cuCtxCreate=2")
+_rc = _hcheck("evcQ")
+chk("a failure through a full card does not quarantine a healthy node",
+    _rc == 1 and _seen == ["8001"] and hrec("evcQ").get("state") != "quarantined"
+    and hrec("evcQ")["last_result"].startswith(hh.CARD_IN_USE_DETAIL))
+quarantine_old("evcQ"); _until = hrec("evcQ")["until"]; _strikes = hrec("evcQ").get("strikes")
+_hcheck("evcQ")
+chk("...nor extends the quarantine of one that is out",
+    hrec("evcQ")["until"] == _until and hrec("evcQ").get("strikes") == _strikes)
+reset_health(); wdb({"8002": node("evcQ", 72000)})
+_rc = _hcheck("evcQ")
+chk("a failure through an idle card still quarantines the node",
+    _rc == 1 and hrec("evcQ").get("state") == "quarantined")
+reset_health(); wdb({"8003": _cpuh}); _seen.clear()
+chk("a node with only a CPU hold job is not probed", _hcheck("evcQ") == 1 and _seen == [])
+hh.cuda_probe = _cp39; reset_health(); wq({}); wdb({})
+
+# ── queue.lock across nodes (2026-11-02) ─────────────────────────────────────
+# /lustre is mounted `localflock`: flock excluded nothing between a `hive submit` on
+# one node and the scheduler on another. Both wrote queue.json.tmp at 00:47:21; the
+# file renamed into place was the scheduler's queue plus the tail of the CLI's, every
+# reader took it for an empty queue, and the next save would have erased 3,656 tasks.
+print("== queue.lock holds across nodes ==")
+import hive_lock as hl
+import threading as _thL
+_LD = hs.QUEUE_LOCK + ".d"
+
+def _fake_holder(host="othernode", pid=4242, t=None, renew=False):
+    """A queue.lock held by a process on another node (which our flock cannot see)."""
+    os.makedirs(_LD)
+    rec = {"host": host, "pid": pid, "token": "x", "n": 0, "t": t if t is not None else time.time()}
+    json.dump(rec, open(_LD + "/owner", "w"))
+    stop = _thL.Event()
+    def _renew():
+        while not stop.wait(0.2):
+            rec["n"] += 1; rec["t"] = time.time()
+            try:
+                json.dump(rec, open(_LD + "/owner", "w"))
+            except OSError:
+                return
+    if renew:
+        _thL.Thread(target=_renew, daemon=True).start()
+    return stop
+
+def _try_lock(timeout):
+    """Seconds it took to get queue.lock, or None if not within `timeout`."""
+    got = []
+    def _go():
+        t0 = time.time()
+        with hs.QueueLock():
+            got.append(time.time() - t0)
+    th = _thL.Thread(target=_go, daemon=True); th.start(); th.join(timeout)
+    return got[0] if got else None
+
+_lease = hl.LEASE_SECS
+hl.LEASE_SECS = 1.5
+_stop = _fake_holder(renew=True)
+chk("a lock another node holds and renews is waited for, however long",
+    _try_lock(4.0) is None)
+_stop.set(); time.sleep(0.3)
+__import__("shutil").rmtree(_LD)
+time.sleep(0.6)
+chk("...and taken once that node lets it go", not os.path.exists(_LD))
+_dt = _try_lock(3.0)
+chk("a free lock is taken at once and given back", _dt is not None and _dt < 0.5
+    and not os.path.exists(_LD))
+
+_fake_holder()          # holder died: owner never changes again
+_dt = _try_lock(6.0)
+chk("a lock whose owner stops renewing is broken after the lease",
+    _dt is not None and 1.4 <= _dt < 4.0 and not os.path.exists(_LD))
+_dead = _sp.Popen(["true"]); _dead.wait()      # reaped: its pid is free
+_fake_holder(host=hl.HOST, pid=_dead.pid)
+_dt = _try_lock(1.0)
+chk("a lock held by a dead process on this node is broken at once", _dt is not None)
+_fake_holder(t=time.time() - 2 * hl.ABANDONED_SECS)
+_dt = _try_lock(1.0)
+chk("a lock last renewed long ago is broken at once", _dt is not None)
+chk("no lock directory or grave is left behind",
+    not [f for f in os.listdir(hs.HIVE_DIR) if f.startswith("queue.lock.d")])
+hl.LEASE_SECS = _lease
+
+print("== queue.lock: red team, 2026-11-02 ==")
+# Two waiters judged the same dead lock; the faster broke it and holds a fresh one.
+# The slower one's break must not move that fresh lock away.
+_fake_holder(); _dead_raw = open(_LD + "/owner").read()
+_fake = json.loads(_dead_raw)
+_fake["t"] = time.time() - 2 * hl.ABANDONED_SECS
+json.dump(_fake, open(_LD + "/owner", "w")); _dead_raw = open(_LD + "/owner").read()
+with hs.QueueLock() as _w2:
+    hl.SharedLock(hs.QUEUE_LOCK)._break(_dead_raw, _fake, "test")   # the late breaker
+    _ok = True
+    try:
+        _w2.check()
+    except hl.LockLost:
+        _ok = False
+    chk("a late breaker leaves the fresh holder's lock alone", _ok and os.path.exists(_LD))
+# A holder renewed between a waiter's look and its break: the break is called off.
+_stop = _fake_holder(renew=True); _old = open(_LD + "/owner").read(); time.sleep(0.5)
+hl.SharedLock(hs.QUEUE_LOCK)._break(_old, json.loads(_old), "test")
+chk("a lock renewed since the waiter looked is not broken", os.path.exists(_LD))
+_stop.set(); time.sleep(0.3); __import__("shutil").rmtree(_LD)
+# A breaker that died holding its turn does not block breaking for good.
+os.mkdir(_LD + ".break"); _fake_holder(t=time.time() - 2 * hl.ABANDONED_SECS)
+_bs = hl.BREAKER_STALE_SECS; hl.BREAKER_STALE_SECS = 0.5
+_dt = _try_lock(5.0)
+chk("a dead breaker's turn is cleared and the dead lock broken", _dt is not None
+    and not os.path.exists(_LD + ".break"))
+hl.BREAKER_STALE_SECS = _bs
+# A read error is no evidence: check() retries, the lock is kept, no cycle is lost.
+_r2 = hl._read2
+with hs.QueueLock() as _lk:
+    _fails = [2]
+    def _flaky(path, tries=3):
+        if path.endswith("/owner") and _fails[0] > 0:
+            _fails[0] -= 1
+            return None
+        return _r2(path, tries)
+    hl._read2 = _flaky
+    _ok = True
+    try:
+        _lk.check()
+    except hl.LockLost:
+        _ok = False
+    hl._read2 = _r2
+    chk("a lock that cannot be read for a moment is still ours", _ok and not _lk._lost)
+# A lock this process could not give back is taken again at once, not after the lease.
+_lk = hs.QueueLock(); _lk.__enter__()
+hl._read2 = lambda path, tries=3: None if path.endswith("/owner") else _r2(path, tries)
+_lk.__exit__(None, None, None); hl._read2 = _r2
+chk("(a lock whose release could not be confirmed is left behind)", os.path.exists(_LD))
+_dt = _try_lock(2.0)
+chk("...and this process takes it back at once", _dt is not None and _dt < 1.0
+    and not os.path.exists(_LD))
+
+# Round 2. A waiter that timed an earlier `.break` must not take a NEW one for stale.
+_w = hl.SharedLock(hs.QUEUE_LOCK); _brk = _LD + ".break"
+os.mkdir(_brk); _w._clear_stale_breaker(_brk); os.rmdir(_brk)
+_bs = hl.BREAKER_STALE_SECS; hl.BREAKER_STALE_SECS = 0.3; time.sleep(0.5)
+os.mkdir(_brk); _w._clear_stale_breaker(_brk)
+chk("a fresh .break turn is not cleared as stale on sight", os.path.exists(_brk))
+os.rmdir(_brk); hl.BREAKER_STALE_SECS = _bs
+# An owner that can never be read is broken after a lease, not waited on for good.
+hl.LEASE_SECS = 1.0
+os.makedirs(_LD + "/owner")              # open() on it fails: unreadable for good
+_dt = _try_lock(5.0)
+chk("a lock whose owner cannot ever be read is broken after the lease",
+    _dt is not None and not os.path.exists(_LD))
+hl.LEASE_SECS = _lease
+# A release that stalled past the lease and moved the NEXT holder's lock puts it back.
+_h = hs.QueueLock(); _h.__enter__(); _h._stop.set(); _h._thread.join()
+_st = _h._state
+os.rename(_LD, _LD + ".x"); __import__("shutil").rmtree(_LD + ".x")
+_fake_holder()                          # the next holder (lock broken while H stalled)
+_h._state = lambda tries=3: "mine"      # H looked before the break, renames after
+_h._thread = None; _h.__exit__(None, None, None)
+chk("a late release gives the next holder's lock back",
+    os.path.exists(_LD) and json.load(open(_LD + "/owner"))["host"] == "othernode")
+__import__("shutil").rmtree(_LD)
+
+# node_health.json that does not parse: load() says "nothing quarantined" for the
+# readers, but nobody may save that over it.
+_hraw = '{"nodes": {"evcX": {"state": "quarantined"'
+open(hh.HEALTH_FILE, "w").write(_hraw)
+_raised = False
+try:
+    hh.save(hh.load())
+except hl.CorruptFile:
+    _raised = True
+chk("hh.save refuses to overwrite a node_health.json that does not parse",
+    _raised and open(hh.HEALTH_FILE).read() == _hraw)
+wq({"1": task(1)}); wdb({"700": node("evcX", 72000)}); _raised = False
+try:
+    hs.run_one_cycle()
+except hl.CorruptFile:
+    _raised = True
+chk("...and a scheduler cycle stops on it: no dispatch to a node that may be quarantined",
+    _raised and open(hh.HEALTH_FILE).read() == _hraw and rq()["1"]["state"] == "pending")
+open(hh.EXCL_FILE, "w").write("{broken")
+_raised = False
+try:
+    hh.track_excludes("123", ["evcX"])
+except hl.CorruptFile:
+    _raised = True
+chk("pool_excludes.json that does not parse is not overwritten either",
+    _raised and open(hh.EXCL_FILE).read() == "{broken")
+open(hh.HEALTH_FILE, "w").write(_hraw)
+_r = _sp.run([sys.executable, os.path.join(LIB, "hive-health"), "list"],
+             capture_output=True, text=True, env=dict(os.environ, HIVE_DIR=hs.HIVE_DIR))
+chk("hive health list says the file is broken instead of 'no records'",
+    _r.returncode == 3 and "not valid JSON" in _r.stderr)
+os.remove(hh.EXCL_FILE); reset_health(); wq({}); wdb({})
+
+# A submit whose save is refused leaves no "submit" event (its id is not taken).
+_sq = hq.save_queue
+def _refuse(*a, **k):
+    raise hl.LockLost("test")
+hq.save_queue = _refuse
+_nev = len(open(ev.EVENTS_FILE).read().splitlines()) if os.path.exists(ev.EVENTS_FILE) else 0
+try:
+    _sub(name="refused")
+except hl.LockLost:
+    pass
+hq.save_queue = _sq
+_nev2 = len(open(ev.EVENTS_FILE).read().splitlines()) if os.path.exists(ev.EVENTS_FILE) else 0
+chk("a submit whose save is refused records no submit event", _nev2 == _nev)
+wq({})
+
+# A writer whose lock was broken (it stalled past the lease) writes nothing.
+wq({"1": task(1)}); _before = open(hs.QUEUE_FILE).read()
+_raised = False
+try:
+    with hs.QueueLock() as _lk:
+        _q = hs.load_queue(_lk); _q["tasks"]["2"] = task(2)
+        os.rename(_LD, _LD + ".stolen"); _fake_holder()     # someone broke it and took it
+        hs.save_queue(_q, _lk)
+except hl.LockLost:
+    _raised = True
+chk("save_queue under a lock that was taken away raises LockLost",
+    _raised and open(hs.QUEUE_FILE).read() == _before)
+chk("...and leaves the new holder's lock alone",
+    json.load(open(_LD + "/owner"))["host"] == "othernode")
+__import__("shutil").rmtree(_LD); __import__("shutil").rmtree(_LD + ".stolen")
+chk("no temp file is left behind by a refused write",
+    not [f for f in os.listdir(hs.HIVE_DIR) if f.startswith("queue.json.") and f.endswith(".tmp")])
+
+# Two processes that cannot see each other's flock (= two nodes under localflock)
+# increment one counter 150 times each under SharedLock: no update is lost.
+_ctr = os.path.join(hs.HIVE_DIR, "ctr.json"); json.dump({"n": 0}, open(_ctr, "w"))
+_worker = f"""
+import json, sys, fcntl
+sys.path.insert(0, {LIB!r})
+import hive_lock as hl
+hl.fcntl.flock = lambda *a: None          # this "node" does not see the other's flock
+for _ in range(150):
+    with hl.SharedLock({hs.QUEUE_LOCK!r}) as lk:
+        d = json.load(open({_ctr!r})); d["n"] += 1
+        hl.write_json({_ctr!r}, d, lock=lk)
+"""
+_ps = [_sp.Popen([sys.executable, "-c", _worker]) for _ in range(2)]
+_rcs = [p.wait(120) for p in _ps]
+chk("two writers that share no flock lose no update (300 of 300)",
+    _rcs == [0, 0] and json.load(open(_ctr))["n"] == 300)
+
+# A queue.json that does not parse is an error, never an empty queue.
+print("== a corrupt queue.json is never read as empty ==")
+wq({"1": task(1), "2": task(2, state="running", node="x", jid="1")})
+_good = open(hs.QUEUE_FILE).read()
+open(hs.QUEUE_FILE, "w").write(_good + 'e",\n "name": "tail of another write"\n}\n')
+_bad = open(hs.QUEUE_FILE).read()
+_raised = False
+try:
+    hs.load_queue(None)
+except hl.CorruptFile:
+    _raised = True
+chk("hive-sched load_queue raises CorruptFile", _raised)
+_raised = False
+try:
+    hs.run_one_cycle()
+except hl.CorruptFile:
+    _raised = True
+chk("a scheduler cycle stops on it and writes nothing",
+    _raised and open(hs.QUEUE_FILE).read() == _bad)
+_r = _sp.run([sys.executable, os.path.join(LIB, "hive-queue"), "submit", "true"],
+             capture_output=True, text=True, env=dict(os.environ, HIVE_DIR=hs.HIVE_DIR))
+chk("hive submit refuses (exit 3), says why, and leaves the file as it was",
+    _r.returncode == 3 and "not valid JSON" in _r.stderr and "Traceback" not in _r.stderr
+    and open(hs.QUEUE_FILE).read() == _bad)
+_r = _sp.run([sys.executable, os.path.join(LIB, "hive-queue"), "list"],
+             capture_output=True, text=True, env=dict(os.environ, HIVE_DIR=hs.HIVE_DIR))
+chk("hive list says the queue is unreadable instead of 'No tasks found'",
+    _r.returncode == 3 and "No tasks" not in _r.stdout and "not valid JSON" in _r.stderr)
+os.remove(hs.QUEUE_FILE)
+chk("a queue.json that does not exist is still a new, empty queue",
+    hs.load_queue(None)["tasks"] == {})
+wq({})
+
+
+# ── hive_account: chenchen first, ai once chenchen's allocation is used up ──────
+hacct = SourceFileLoader("hive_account", os.path.join(LIB, "hive_account.py")).load_module()
+hacct.HIVE_DIR = hs.HIVE_DIR
+hacct.STATE_FILE = os.path.join(hs.HIVE_DIR, "account_state.json")
+hacct.POOL_LOG_DIR = os.path.join(hs.HIVE_DIR, "pool-logs")
+_pc = os.path.join(hs.HIVE_DIR, "pool_config.json")
+_pc_old = open(_pc).read() if os.path.exists(_pc) else None
+if os.path.exists(hacct.STATE_FILE):
+    os.remove(hacct.STATE_FILE)
+open(_pc, "w").write(json.dumps({}))
+chk("accounts: none configured -> no --account", hacct.configured() == [] and hacct.current() is None)
+open(_pc, "w").write(json.dumps({"account": "solo"}))
+chk('accounts: "account" alone is a list of one', hacct.current() == "solo")
+open(_pc, "w").write(json.dumps({"accounts": ["chenchen", "ai", "chenchen", ""]}))
+chk("accounts: in order, duplicates and blanks dropped; the first is used",
+    hacct.configured() == ["chenchen", "ai"] and hacct.current() == "chenchen")
+chk("accounts: only allocation-minute reasons mean used up",
+    all(hacct.SPENT_RE.match(r) for r in ("AssocGrpGRESMinutes", "AssocGrpCPUMinutesLimit",
+                                          "AssocGrpBillingMinutes"))
+    and not any(hacct.SPENT_RE.match(r) for r in ("AssocGrpCPURunMinutesLimit", "AssocGrpGRESRunMinutes",
+                                                  "Priority", "Resources", "AssocGrpGRES", "QOSGrpGRESMinutes")))
+_hold_out = os.path.join(hacct.POOL_LOG_DIR, "slurm-7001.out")
+_calls = []
+def _fake_slurm(argv, _sq="7001|chenchen|AssocGrpGRESMinutes\n7002|chenchen|AssocGrpGRESMinutes\n"
+                          "7003|chenchen|Priority\n7004|ai|AssocGrpGRESMinutes\n"):
+    _calls.append(argv)
+    if argv[0] == "squeue":
+        return _sq
+    if argv[:2] == ["scontrol", "show"]:
+        return f"JobId={argv[3]}\n   StdOut={_hold_out if argv[3] == '7001' else '/home/x/slurm-7002.out'}\n"
+    if argv[0] == "scancel":
+        return ""
+    return None
+_orig_slurm = hacct._slurm
+hacct._slurm = _fake_slurm
+_r = hacct.sync()
+chk("sync: chenchen (and ai) seen used up are marked, for this month",
+    _r["spent"] == ["ai", "chenchen"] and hacct.spent() == {"chenchen", "ai"})
+chk("sync: all used up -> the last account", hacct.current() == "ai")
+chk("sync: only the queued HOLD job on a used-up account other than the target is cancelled",
+    _r["cancelled"] == {"7001": "chenchen"} and ["scancel", "7001"] in _calls
+    and not any(c[0] == "scancel" and c[1] != "7001" for c in _calls))
+os.remove(hacct.STATE_FILE); _calls.clear()
+hacct._slurm = lambda argv: _fake_slurm(argv, "7001|chenchen|AssocGrpGRESMinutes\n")
+_r = hacct.sync()
+chk("sync: chenchen used up -> ai is used, chenchen's queued hold job cancelled",
+    hacct.current() == "ai" and _r["cancelled"] == {"7001": "chenchen"})
+chk("sync: used up is for this month only",
+    hacct.current(now=time.time() + 40 * 86400) == "chenchen")
+_calls.clear()
+hacct._slurm = lambda argv: _fake_slurm(argv, "7001|chenchen|Priority\n")
+os.remove(hacct.STATE_FILE)
+chk("sync: nothing used up -> nothing marked, nothing cancelled",
+    hacct.sync() == {"spent": [], "cancelled": {}} and hacct.current() == "chenchen"
+    and not any(c[0] == "scancel" for c in _calls))
+hacct._slurm = lambda argv: None
+chk("sync: SLURM cannot be asked -> None, nothing changes", hacct.sync() is None)
+hacct._slurm = _orig_slurm
+_acct_script = os.path.join(hs.HIVE_DIR, "acct_test.slurm")
+open(_acct_script, "w").write("#!/bin/bash\n#SBATCH --account=other\nsleep 1\n")
+_r = _sp.run([sys.executable, os.path.join(LIB, "hive-pool"), "add", _acct_script, "--dry-run"],
+             capture_output=True, text=True, env=dict(os.environ, HIVE_DIR=hs.HIVE_DIR))
+_sb = open(os.path.join(hs.HIVE_DIR, "mock_sbatch.log")).read() if os.path.exists(
+    os.path.join(hs.HIVE_DIR, "mock_sbatch.log")) else ""
+chk("hive pool add puts the current account on the sbatch line",
+    "--account=chenchen" in _sb.splitlines()[-1] if _sb else False)
+os.remove(_acct_script)
+if os.path.exists(hacct.STATE_FILE):
+    os.remove(hacct.STATE_FILE)
+if _pc_old is None:
+    os.remove(_pc)
+else:
+    open(_pc, "w").write(_pc_old)
+
+
+# ── home cluster: on another cluster hive is forwarded, its daemons do not start ──
+import tempfile as _tf, shutil as _sh
+_hd = _tf.mkdtemp(prefix="hive-home-"); _hb = os.path.join(_hd, "bin"); os.makedirs(_hb)
+def _mk(name, body):
+    with open(os.path.join(_hb, name), "w") as f:
+        f.write("#!/bin/bash\n" + body)
+    os.chmod(os.path.join(_hb, name), 0o755)
+_mk("scontrol", 'echo "ClusterName             = $(cat "$HIVE_DIR/mock_cluster")"\n'
+               'for i in $(seq 1 20000); do echo "Filler$i = x"; done\n')
+_mk("ssh", 'printf "%s\\n" "$@" >> "$HIVE_DIR/ssh.log"; [[ "${@: -1}" == true ]] && '
+           '{ [[ "$*" == *" downhost true" ]] && exit 255; exit 0; }; echo FORWARDED; exit 7\n')
+_henv = dict(os.environ, HIVE_DIR=_hd, PATH=_hb + os.pathsep + os.environ["PATH"], HIVE_OWNER="me x")
+_henv.pop("HIVE_NO_FORWARD", None)
+_HIVE = os.path.join(os.path.dirname(LIB), "hive")
+def _hive(*a, cwd=None):
+    return _sp.run(["bash", _HIVE, *a], capture_output=True, text=True, env=_henv, cwd=cwd)
+open(os.path.join(_hd, "mock_cluster"), "w").write("newton")
+_r = _hive("help")
+chk("home cluster: no home_cluster file -> runs here", "FORWARDED" not in _r.stdout and _r.returncode == 0)
+open(os.path.join(_hd, "home_cluster"), "w").write("newton downhost evuser1\n")
+_r = _hive("help")
+chk("home cluster: on the home cluster -> runs here, ssh never called",
+    "FORWARDED" not in _r.stdout and not os.path.exists(os.path.join(_hd, "ssh.log")))
+open(os.path.join(_hd, "mock_cluster"), "w").write("stokes"); _sh.rmtree(os.path.join(_hd, "cluster-of"))
+_r = _hive("submit", "--name", "a b", "python x.py --s 'q r'; echo $HOME", cwd=_hd)
+_log = open(os.path.join(_hd, "ssh.log")).read()
+_cmd = _log.strip().splitlines()[-1]
+chk("home cluster: elsewhere -> forwarded to the first host that answers, exit code kept",
+    "FORWARDED" in _r.stdout and _r.returncode == 7 and "\nevuser1\n" in _log
+    and _log.count("FORWARDED") == 0 and _log.split("\ntrue\n")[0].count("downhost") == 1)
+_back = _sp.run(["bash", "-c", "set -- " + _cmd.split(" exec env ", 1)[1] + '; printf "%s\\n" "$@"'],
+                capture_output=True, text=True).stdout.splitlines()
+chk("home cluster: same directory, HIVE_* variables, and every argument arrives as it was typed",
+    _cmd.startswith("cd " + _hd + " ") and "HIVE_OWNER=me x" in _back and f"HIVE_DIR={_hd}" in _back
+    and _back[-4:] == ["submit", "--name", "a b", "python x.py --s 'q r'; echo $HOME"]
+    and os.path.realpath(_HIVE) in _back)
+open(os.path.join(_hd, "home_cluster"), "w").write("newton\n")
+_r = _hive("list")
+chk("home cluster: elsewhere and no host named -> refuses, says where hive runs",
+    _r.returncode == 3 and "newton" in _r.stderr)
+_r = _sp.run([sys.executable, os.path.join(LIB, "hive-sched")], capture_output=True, text=True, env=_henv)
+chk("home cluster: hive-sched does not start on another cluster, and writes no pid",
+    _r.returncode == 3 and not os.path.exists(os.path.join(_hd, "sched.pid"))
+    and "not starting" in open(os.path.join(_hd, "sched.log")).read())
+_r = _sp.run(["bash", os.path.join(LIB, "hive-daemon")], capture_output=True, text=True, env=_henv)
+chk("home cluster: the node poller does not start on another cluster",
+    _r.returncode == 3 and not os.path.exists(os.path.join(_hd, "node_monitor.pid")))
+_sh.rmtree(_hd, ignore_errors=True)
 
 print(f"\nPYTHON SUITE: {P['pass']} passed, {P['fail']} failed")
 sys.exit(1 if P["fail"] else 0)

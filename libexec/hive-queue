@@ -47,6 +47,7 @@ PYTHON      = sys.executable  # same interpreter (vlm conda env)
 sys.path.insert(0, LIBEXEC_DIR)
 import hive_events as ev
 import hive_health as hh   # expand_nodes for --exclude
+import hive_lock as hl     # queue.lock across nodes (flock alone is node-local here)
 
 HEARTBEAT_DAEMON_TIMEOUT = 90   # 3× poll interval → daemon considered dead
 
@@ -69,38 +70,26 @@ STATE_COLORS = {
 }
 
 
-# ── Queue file helpers (all under flock) ──────────────────────────────────────
+# ── Queue file helpers (all under queue.lock) ────────────────────────────────
+# queue.lock is a hive_lock.SharedLock: flock (same node) + a lease directory (across
+# nodes). /lustre is mounted `localflock`: with flock alone a submit from this node and
+# the scheduler on another wrote queue.json at once and left it unreadable
+# (2026-11-02). See hive_lock.py.
 
-class QueueLock:
-    def __init__(self):
-        self._fd = None
-
-    def __enter__(self):
-        os.makedirs(HIVE_DIR, exist_ok=True)
-        self._fd = open(QUEUE_LOCK, 'w')
-        fcntl.flock(self._fd, fcntl.LOCK_EX)
-        return self._fd
-
-    def __exit__(self, *_):
-        fcntl.flock(self._fd, fcntl.LOCK_UN)
-        self._fd.close()
+def QueueLock():
+    return hl.SharedLock(QUEUE_LOCK)
 
 
 def load_queue(lfd=None):
-    if not os.path.exists(QUEUE_FILE):
-        return {"version": 1, "next_id": 1, "tasks": {}}
-    try:
-        with open(QUEUE_FILE) as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return {"version": 1, "next_id": 1, "tasks": {}}
+    """The queue. A queue.json that is there but does not parse raises
+    hl.CorruptFile (main() reports it): read as empty, the next save would erase
+    every task and hand out ids from 1 again."""
+    return hl.load_json_strict(QUEUE_FILE, {"version": 1, "next_id": 1, "tasks": {}})
 
 
 def save_queue(data, lfd):
-    tmp = QUEUE_FILE + ".tmp"
-    with open(tmp, 'w') as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp, QUEUE_FILE)
+    hl.write_json(QUEUE_FILE, data, indent=2,
+                  lock=lfd if isinstance(lfd, hl.SharedLock) else None)
 
 
 # ── Time helpers ──────────────────────────────────────────────────────────────
@@ -1186,7 +1175,7 @@ def _submit(args, out):
                       f"{', '.join(map(str, missing))}", file=sys.stderr)
                 sys.exit(2)
 
-        created = []
+        created, submit_events = [], []
         array_id = None
         for a_idx in array_idx:
             task_id = queue["next_id"]
@@ -1243,13 +1232,17 @@ def _submit(args, out):
             }
             queue["tasks"][str(task_id)] = task
             created.append(task_id)
-            ev.record("submit", task=task_id, name=spec.get("name") or None,
+            submit_events.append(dict(task=task_id, name=spec.get("name") or None,
                       owner=spec.get("owner") or None,
                       est_runtime_secs=est_secs, need_mb=spec.get("need_mb") or None,
                       priority=spec.get("priority") or None,
                       array_id=array_id, array_index=a_idx,
-                      depends_on=after or None)
+                      depends_on=after or None))
         save_queue(queue, lfd)
+        # After the save: a save refused (LockLost) must leave no "submit" behind for a
+        # task that does not exist — its id would be handed out again.
+        for e_ in submit_events:
+            ev.record("submit", **e_)
 
     wake_scheduler()
     if getattr(args, "quiet", False):
@@ -1261,9 +1254,10 @@ def _submit(args, out):
     if gang:
         print(f"Submitted multi-node task #{array_id}: {gang} members "
               f"(ids {created[0]}-{created[-1]}){owner_s}")
-        print(f"  they start together, each on "
-              + ("its own hold job (the same node is fine)" if same_node else "its own node")
-              + "; every member runs the command "
+        print(f"  they start together, "
+              + ("all on ONE node, each in its own hold job" if same_node
+                 else "each on a node of its own")
+              + ", all in one partition; every member runs the command "
               f"with $HIVE_GANG_RANK (0..{gang - 1}), $HIVE_GANG_SIZE and $HIVE_GANG_HOSTS")
         print(f"  if one member fails the others are stopped · hive wait --array {array_id} · "
               f"hive cancel --array {array_id}")
@@ -2205,12 +2199,14 @@ def build_parser():
                     help="Never run on a slow node, however long the task")
     ps.add_argument("--nodes", type=int, metavar="N",
                     help="Multi-node task: N members that start together, each on a node of "
-                         "its own, all running the command with $HIVE_GANG_RANK / "
-                         "$HIVE_GANG_SIZE / $HIVE_GANG_HOSTS. If one fails the rest is stopped")
+                         "its own, all in ONE partition, all running the command with "
+                         "$HIVE_GANG_RANK / $HIVE_GANG_SIZE / $HIVE_GANG_HOSTS. If one fails "
+                         "the rest is stopped")
     ps.add_argument("--same-node", dest="same_node", action="store_true", default=None,
-                    help="With --nodes: the members may share a node, as long as each has "
-                         "its own GPUs. For several 1-GPU hold jobs on one node, whose cards "
-                         "no single process can see together")
+                    help="With --nodes: ALL members on one node, each in its own hold job "
+                         "(several 1-GPU hold jobs of one node used together). NCCL then "
+                         "goes through host memory, not NVLink: for NVLink use one hold "
+                         "job with N cards and --gpus N")
     ps.add_argument("--no-preempt", dest="preempt", action="store_false", default=None,
                     help="Override `#HIVE preempt=yes` of the file")
     ps.add_argument("--no-preemptible", dest="preemptible", action="store_false", default=None,
@@ -2363,6 +2359,10 @@ def main():
     args = parser.parse_args()
 
     os.makedirs(HIVE_DIR, exist_ok=True)
+    try:
+        hl.refuse_if_corrupt(hh.HEALTH_FILE)
+    except hl.CorruptFile as e:
+        print(f"{C_RED}hive: the scheduler is suspended — {e}{C_RESET}", file=sys.stderr)
 
     cmd = args.command
     if cmd in ("list", "ls"):
@@ -2417,4 +2417,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except hl.CorruptFile as e:
+        print(f"hive: {e}\n  The scheduler has stopped too. Repair or restore "
+              f"{QUEUE_FILE} (see `hive help` / references/troubleshooting.md).",
+              file=sys.stderr)
+        sys.exit(3)
+    except hl.LockLost as e:
+        print(f"hive: {e}. Run the command again.", file=sys.stderr)
+        sys.exit(3)

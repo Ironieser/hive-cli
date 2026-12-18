@@ -226,7 +226,25 @@ GPU for a reading and creates a CUDA context, each under a deadline:
 | ok | — | — |
 
 A node with no hold job on it comes back when SLURM reports it rebooted, or when a small
-`hive_canary` job on it probes healthy.
+`hive_canary` job on it probes healthy. With `"accounts": ["chenchen", "ai"]` in pool_config.json hold
+jobs are charged to the first account whose allocation SLURM has not reported used up
+this month (a queued job waiting with `AssocGrp…Minutes`); queued hold jobs stuck on a
+used-up account are cancelled and autoscale replaces them on the next one. The canary is
+submitted with that account and as many cards as `"partition_min_gpus"` says its partition needs
+(e.g. `{"highgpu": 4}`), for clusters that refuse a job without them.
+
+### Two clusters, one home directory
+
+If `~/.hive` is on a filesystem that another SLURM cluster mounts too, write hive's own
+cluster and its login hosts into `~/.hive/home_cluster`:
+
+```
+newton evuser1 evuser2
+```
+
+On the other cluster `hive …` is then run over ssh on the first of those hosts that
+answers — same directory, same `HIVE_*` variables — and the scheduler and the node poller
+never start there.
 
 ### Pool autoscale
 
@@ -239,7 +257,14 @@ in `~/.hive/pool_config.json` makes the scheduler keep `min_nodes` usable hold j
 replace the ones about to expire. It submits jobs on its own, so it is bounded:
 `max_nodes` in total, 2 per decision, one decision per 10 minutes, 12 per day, nothing
 after `until` (required). It counts hold jobs by asking SLURM and does nothing when it
-cannot. With `"active_within": "48h"` it only acts while hive is in use (a task submitted
+cannot. A queued hold job counts only while SLURM expects it to start within
+`renew_before` (or is too new to have been planned): one waiting weeks for a full
+partition is not capacity. With `"fallback_presets": ["normal"]` a hold job is submitted
+with the first of `preset` and these that SLURM would start in time, else the one it
+would start soonest (`hive pool add PRESET --dry-run` shows SLURM's answer); a fallback
+uses its script's own `--time`. A queued hold job that is not due in time still stands in
+for a new one unless the new one would be there sooner — so a full cluster is not
+answered with more queued jobs, and without `fallback_presets` nothing changes. With `"active_within": "48h"` it only acts while hive is in use (a task submitted
 in that time, or still pending or running). `hive pool autoscale` shows what it would do. Other keys: `"prefer_partitions"`,
 `"fair_share"`, `"exclude"`, `"auto_prune_days"` (default 14), `"log_keep_days"`.
 
@@ -248,6 +273,11 @@ A hold job on a quarantined node takes no task and is still charged. With
 three health checks in a row over at least an hour. SLURM is asked first, a hold job with
 a task on it is never touched, at most four are cancelled per day, and none while more
 GPU hold jobs are broken than working. `hive health` lists what was cancelled.
+
+A quarantined node is never asked for. A node hive cancelled a hold job on is not asked
+for again for 2 h — doubling, up to 24 h, with each further cancellation — even if it
+leaves quarantine through another hold job in the meantime (one dead card, one good).
+After that a new hold job may land there, on trial: cancelled after two failed checks.
 
 ### Keeping the queue tidy
 

@@ -17,7 +17,7 @@
 | Node shows `PFAIL` | `hive poll` | probe failed; `probe_detail` in `node_monitor.json` says why (`srun_failed` = couldn't run, `gpu_unresponsive` / `no_gpu_devices` = broken node). hive still verifies before dispatch |
 | Task stays `CANCELLING` | `hive queue daemon status` | the scheduler stops running tasks (≤ 30 s). If it is alive but not acting: `hive cancel --force ID` marks the task cancelled now; from another host the step itself is only stopped once that scheduler acts |
 | `hive queue daemon stop` says the scheduler is on another host | — | it leaves a stop request the scheduler honours within seconds; if it does not, log in to that host and stop it there |
-| `pool_empty` although autoscale is on | `hive pool autoscale` | it says why it is not submitting (max_nodes reached by unusable hold jobs, daily limit, `until` passed) |
+| `pool_empty` although autoscale is on | `hive pool autoscale` | it says why it is not submitting (max_nodes reached by unusable hold jobs or by queued ones with no start in sight, daily limit, `until` passed) |
 | `waiting_for_gang` never clears | `hive nodes` | the pool has fewer free NODES than `--nodes` asks for; two hold jobs on one node are one node |
 | Task `failed` with exit 126, or `cancelled` with `gang_member_failed` | `hive list --state failed` | another member of its multi-node task failed; that member's log says why |
 | `hive nodes` row says `[unreadable record: …]` | `hive poll` | the node DB holds something the table cannot read for that hold job; the other rows are right |
@@ -28,6 +28,8 @@
 | `hive nodes` looks stale (`node!`, old "last polled") | `hive poll` | forces a poll; dispatch never trusts the table alone |
 | `hive submit` errors "cmd must not contain srun" | — | drop the `srun` prefix; hive dispatches itself |
 | Same command works on one node, dies at `torch.cuda.set_device` on another | `hive health check NODE` | node fault; report it |
+| Any `hive` command exits 3: `queue.json is not valid JSON` | — | hive stopped writing (the scheduler suspends its cycles too) so no task is lost. Don't delete or hand-edit the file and don't resubmit; report it (`hive feedback submit`) — the owner restores it |
+| A command pauses, then `hive: waiting for queue.lock (held by NODE pid N)` | — | another node holds the queue lock. A dead holder's lock is broken after 60 s by itself; don't remove `~/.hive/queue.lock.d` by hand |
 
 ## Scheduler health
 
@@ -63,6 +65,19 @@ least an hour (a check that finds the card in use counts for nothing: `card_in_u
 that was not submitted by `hive pool add`; at most four a day; and none while more GPU
 hold jobs are broken than working (that looks like a cluster or probe problem — a person
 should look). The node stays quarantined; `hive health` lists what was cancelled.
+
+**No new hold job on a node that was bad.** A quarantined node is never asked for
+(`pool add` and the queued hold jobs exclude it). And when hive has had to cancel a hold
+job for a broken GPU, the node is not asked for again for 2 h — 4 h, 8 h … up to 24 h
+with each further cancellation there — even if it leaves quarantine in the meantime: a
+healthy probe through a hold job that was already there brings the node back for tasks,
+but on a node with one dead card and one good the free card is the dead one. `hive
+health` shows until when. After that a hold job may land there again, on trial: with
+the node's record it is cancelled after two failed checks (minutes) instead of an hour,
+at most twelve such a day. The record goes when a later hold job has been healthy a day
+after the last cancellation, after a week without one, or with `hive health clear NODE`.
+Nodes that are dead as a whole stay quarantined until a reboot or a canary job
+(`hive_canary`: a 15-minute job pinned to the node, every 6 h) finds them healthy.
 
 ## Checkpoint loss on reclaim
 

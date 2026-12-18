@@ -25,6 +25,17 @@ DBPOST_BIN="${_LIBEXEC}/hive-dbpost"
 
 write_node_heartbeat() { date -Iseconds > "$NODE_HB" 2>/dev/null || true; }
 
+# Never on another cluster than hive's own ($HIVE_DIR/home_cluster, see `hive`): a poller
+# there lists that cluster's jobs and writes an empty pool over the real one.
+if [[ -r "${HIVE_DIR}/home_cluster" ]]; then
+    read -r _home_cluster _ < "${HIVE_DIR}/home_cluster" || true
+    _here="$(env -u SLURM_CONF scontrol show config 2>/dev/null | awk '$1 == "ClusterName" && !n++ {print $3}' || true)"
+    if [[ -n "$_home_cluster" && "$_here" != "$_home_cluster" ]]; then
+        echo "hive-daemon: this is cluster '${_here:-unknown}', hive runs on '$_home_cluster' — not starting" >&2
+        exit 3
+    fi
+fi
+
 # ── signal handling ───────────────────────────────────────────────────────────
 SIGUSR1_RECEIVED=0
 trap 'log "Received SIGTERM/SIGINT, exiting."; rm -f "$PID_FILE" "$NODE_HB"; exit 0' TERM INT

@@ -145,9 +145,25 @@ left in the install dir and excludes `feedback/inbox/` from its `rsync --delete`
   health step then calls `hh.check_without_hold_job`: release if `scontrol` reports a
   `BootTime` after the quarantine, else a `hive_canary` batch job pinned to the node
   (two probes; one outstanding per node; every `CANARY_INTERVAL_SECS`; opt out with
-  `"health_canary": false` in `pool_config.json`). The pollers filter `hive_canary` out
+  `"health_canary": false` in `pool_config.json`). The canary asks for the account of `hive_account.current()` and
+  the partition's `"partition_min_gpus"` (`canary_slurm_args`): SLURM refuses it
+  otherwise (Newton, Slurm 25.11), and a refused canary keeps a node out for good. The pollers filter `hive_canary` out
   by job name, or a canary would show up as a hold job. The offline suite mocks
   `scontrol`/`sbatch`/`scancel` — keep it that way, the real ones are on `PATH`.
+- **hive has a home cluster when `~/.hive` is shared between clusters.** `$HIVE_DIR/home_cluster`
+  (`<ClusterName> [login host ...]`, e.g. `newton evuser1 evuser2`): on any other cluster the
+  `hive` dispatcher runs the whole command on the first host that answers (ssh; same cwd,
+  `HIVE_*` variables, each argument `%q`-quoted; the host is asked `true` first so a command is
+  never sent twice), and `hive-sched` / `hive-daemon` refuse to start (`foreign_cluster`). A
+  scheduler on Stokes would ask Stokes' SLURM and its heartbeat would keep Newton's from
+  starting. The cluster of a host is cached in `cluster-of/<host>`. `HIVE_NO_FORWARD=1` skips
+  the forwarding only.
+- **Accounts: the first of `"accounts"` not used up this month** (`hive_account`). A non-admin
+  cannot read an account's allocation, so "used up" is SLURM's pending reason
+  `AssocGrp*Minutes` (not `*RunMinutes`) on any queued job of the user; it lasts until the
+  month changes (usage resets monthly). `hive pool add` (so autoscale) and the canary use
+  it; the scheduler cancels a queued HOLD job waiting on a used-up account when another is
+  left — Newton refuses `scontrol update Account=`, but still allows `ExcNodeList=`.
 - **`--timeout` is enforced, `--est-runtime` is a hint.** Over `timeout_secs` of run time
   the scheduler SIGTERMs the step: `failed`, exit 124, `fail_reason: timeout`. It is the
   command's doing — never retried, never a strike against the node.
@@ -228,6 +244,21 @@ left in the install dir and excludes `feedback/inbox/` from its `rsync --delete`
   `released_jobs` BEFORE the scancel; final pass only. `hive pool release` keeps its
   human-only gate — this is the one other way a hold job is cancelled, do not add a third.
   Two hold jobs sat two days on dead cards (evc24/evc27, 2026-10-01) before this.
+- **"No task here" and "no hold job here" are two lists.** Quarantine is the first;
+  `hh.no_apply_nodes()` the second — every quarantined node PLUS every node whose
+  `no_apply_until` is running — and it is what `pool add` and the queued hold jobs
+  exclude. The ban exists only where hive cancelled a hold job (`release_hold_job`;
+  `apply_bans`, `ban_t`): 2 h, doubling per cancellation, at most 24 h, rolled forward
+  by failed checks, and a release of the node does not end it: on evc43 (one dead card,
+  one good) the good card released the node seven times and SLURM handed the dead one
+  to the next hold job each time (2026-10-11). A plain quarantine starts NO ban —
+  evc101/104 flap and come back within the hour, and highgpu has four nodes. Never open
+  a node that is still quarantined: nothing may be able to cancel what lands there.
+  After the ban a hold job that is not in `ban_witness` is on trial (`PROBATION_FAILS`
+  checks `PROBATION_MIN_SECS` apart, own daily limit); a witness list that cannot be
+  read puts nobody on trial. The record lapses after `BAN_MEMORY`, or by `proved` — a
+  later hold job healthy more than a day after the last cancellation — or `hive health
+  clear`. Ban and cancellation are one save, BEFORE the scancel, undone if it fails.
 - **`slow` is a third node state, between ok and quarantined.** A node whose CUDA
   context is created, but in more than `CUDA_INIT_DEADLINE`, is `slow`
   (`hh.mark_slow`): it takes only tasks for which `hh.task_accepts_slow()` holds
@@ -242,8 +273,17 @@ left in the install dir and excludes `feedback/inbox/` from its `rsync --delete`
 - **Placement is decided, then committed.** `find_slot()` says where a task can run and
   reserves its cards, `commit()` dispatches, `release()` gives a reservation back. A
   multi-node task (`gang_size`; members are an array, `array_index` = rank) places
-  ALL members through `find_slot(avoid_nodes=…)` or releases every reservation; a
-  member that fails, is cancelled or is requeued ends the gang (`abort_broken_gangs`).
+  ALL members through `find_slot(avoid_nodes=…, only_partition=…, only_node=…)` or
+  releases every reservation; a member that fails, is cancelled or is requeued ends the
+  gang (`abort_broken_gangs`). **A gang is one partition** (highgpu+normal measured
+  6.4 GB/s vs 15.7 for highgpu alone), and **`--same-node` is one node** (it meant
+  "may share" and spread members, feedback #41); groups are tried in
+  `prefer_partitions` order, and pass 1 stops at the first group it asks probes for.
+  Members sharing a node get `gang_node_shared` → the wrapper exports
+  `NCCL_P2P_DISABLE=1 NCCL_CUMEM_ENABLE=0` (two hold jobs = two cgroups: NCCL picks
+  P2P/cuMem to a card it cannot open and dies, `invalid device ordinal`), plus
+  `"gang_env"` from pool_config.json (cluster-specific, here GDR off); all only if unset.
+  NVLink is only ever used INSIDE one hold job (`--gpus N`).
 - **Preemption is opt-in on both sides and is a requeue, not a cancel.** The victim
   gets `cancel_requested` + `preempted_by`; the cancel branch of step (1) turns that
   into `pending`. Never pick a victim of equal priority, a gang member, or one that
@@ -258,6 +298,24 @@ left in the install dir and excludes `feedback/inbox/` from its `rsync --delete`
   `scontrol show job`; no such line = it counts). `hive pool autoscale` must go through the same functions.
   `"active_within"` ties it to use (`last_submit()`; owner `hive-selftest` does not
   count): an unreadable record means "no use", never "use".
+- **A queued hold job is capacity only if it is on its way** (`on_its_way`): SLURM
+  expects it to start within `renew_before` (`squeue %S`), or it is younger than
+  `QUEUE_GRACE`; one SLURM says nothing about at all counts (unknown never submits).
+  It ALWAYS counts towards `max_nodes` — it will run one day. With `"fallback_presets"`
+  the preset is chosen per decision by `choose_preset`: first that starts in time, else
+  soonest, asked through `hive pool add --dry-run` so the estimate has the quarantine
+  exclusions (without them SLURM names a broken node, whose cards are always free).
+  Twelve hold jobs queued for weeks read as "29 usable of 10 wanted" (2026-10-09).
+  **And one that is not on its way still stands in for a new one unless the new one
+  would be there sooner** (`covers`: same partition = it is ahead; or it starts no
+  later). Without that the first version filled a slow queue up to `max_nodes`, one job
+  per grace period. `covers` says "stands in" for everything it does not know (no
+  start or no partition in SLURM's answer, no `%P`; `%P` may be a list). No
+  `fallback_presets` = SLURM is not asked = every queued hold job counts, figures and
+  text exactly as before; an estimate missing for ANY preset keeps the main preset with
+  no offer. What remains bounded only by `max_nodes`: when the soonest partition
+  changes between decisions, each partition can get the deficit once. Scheduler and
+  `hive pool autoscale` both go through `plan_choice`.
 - **`--warn-before` signals the command's process group.** The command runs under
   `setsid` with a no-op USR1 trap in its shell; signalling that shell alone killed it
   and orphaned the program behind it. The heartbeat and sampler loops ignore USR1.
@@ -337,8 +395,17 @@ left in the install dir and excludes `feedback/inbox/` from its `rsync --delete`
   `checkpoint_warning`, log banner, `hive wait` ⚠) — the new run starts fresh. A dead
   task whose hold-job is **still alive** is a self-crash → `failed`, no retry (don't loop
   a buggy command). Both capped at `MAX_ATTEMPTS`. Never auto-retry the alive-hold-job case.
-- All queue mutations go through `flock` on `queue.lock`; the node DB has its own `flock`
-  on `node_monitor.json.lock`. `nodes`/`queue`/`top` treat `queue.json` as authoritative
+- **`queue.lock` is a `hive_lock.SharedLock`, not a bare flock.** `/lustre` is mounted
+  `localflock`: flock excludes nothing between nodes, and a `hive submit` on one node and
+  the scheduler on another wrote `queue.json` at once (2026-11-02) — the result did not
+  parse, was read as an empty queue for 8 h, and the next save would have erased 3,656
+  tasks. SharedLock adds an mkdir lease directory (`queue.lock.d`) the holder renews;
+  writers `check()` before writing (`LockLost` → write nothing); temp files are named for
+  host+pid (`hl.write_json`); a state file that is there but does not parse raises
+  `CorruptFile` — **never read a broken queue.json as empty**. Every new lock on a file in
+  `~/.hive` that more than one node writes must be a SharedLock.
+- All queue mutations go through `queue.lock` (above); the node DB has its own `flock`
+  on `node_monitor.json.lock` (the poller is a singleton; temp files are PID-scoped). `nodes`/`queue`/`top` treat `queue.json` as authoritative
   for the TASK column.
 - Daemon stop/restart sweeps **all** stale `hive-daemon` processes (>60s old), not just
   the PID-file entry — multiple zombie daemons each burn `srun` steps and can exhaust

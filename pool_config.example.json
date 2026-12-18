@@ -2,6 +2,8 @@
   "_comment": "Copy this file to ~/.hive/pool_config.json and edit for your cluster. Never commit pool_config.json to git.",
   "default": "normal",
   "exclude": "",
+  "accounts": [],
+  "partition_min_gpus": {},
   "health_canary": true,
   "release_broken_hold_jobs": false,
   "prefer_partitions": [],
@@ -12,6 +14,7 @@
   "autoscale": {
     "enabled": false,
     "preset": "highgpu",
+    "fallback_presets": ["normal"],
     "min_nodes": 4,
     "max_nodes": 6,
     "time": "7-00:00:00",
